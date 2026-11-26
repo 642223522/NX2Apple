@@ -123,14 +123,64 @@ import XCTest
         XCTAssertEqual(ordered.map(\.target), [BuildTarget.mac, BuildTarget.ios, BuildTarget.ios])
     }
 
-    func testSheetsAndDualPlatformStatusRenderCleanlyOffscreen() throws {
+    @MainActor func testSingleAndBatchRefreshOpenTheRedesignedQueueEditor() throws {
+        for entrypoint in ["hero.rebuild", "hero.rebuildAll"] {
+            let stores = makeStores()
+            let repo = temporary.appendingPathComponent(UUID().uuidString)
+            let marker = repo.appendingPathComponent(EngineLayout.marker)
+            try fm.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: marker)
+            stores.repo.path = repo.path
+            stores.dependencies.checked = true
+            stores.dependencies.deps = [Dep(id: "xcode", name: "dep.xcode", hint: "", present: true, installCmd: [])]
+            stores.deviceStore.exportIPA = false
+            stores.deviceStore.installDevice = ""; stores.deviceStore.signingTeam = ""
+            let package = repo.appendingPathComponent("game.nsp")
+            try Data().write(to: package)
+            var game = LibraryGame(titleID: tidFast, name: "Fixture refresh")
+            game.appPath = try makeMacApp(titleID: tidFast, name: "Fixture refresh " + UUID().uuidString)
+            game.hasShellFramework = true
+            game.inputs = ["base": [package.path]]
+            let library = GameLibrary(file: repo.appendingPathComponent("library.json"))
+            library.upsert(game)
+            library.selectedID = game.id
+            let pad = PadFocus()
+            let host = NSHostingView(rootView: LauncherView(stores: stores, library: library, performStartupChecks: false,
+                olderTools: [game.id], padFocus: pad, artworkStore: makeArtworkStore()))
+            let window = OffscreenWindow(size: .init(width: 1400, height: 900))
+            window.contentView = host; window.orderFront(nil)
+            defer { window.orderOut(nil); window.contentView = nil; window.close() }
+            func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.3)) }
+            settle()
+            XCTAssertNotNil(pad.frame(of: entrypoint))
+            pad.show(default: entrypoint); pad.activate(); settle()
+            if entrypoint == "hero.rebuildAll" {
+                XCTAssertEqual(pad.scope, "batchRefresh")
+                pad.focused = "batchRefresh.confirm"
+                XCTAssertNotNil(pad.frame(of: "batchRefresh.confirm"))
+                pad.activate(); settle()
+            }
+            XCTAssertEqual(stores.queue.games.count, 1)
+            XCTAssertTrue(stores.queue.games.first?.both == true)
+            XCTAssertFalse(stores.build.running, "missing iOS delivery settings keeps the staged queue reviewable")
+            XCTAssertEqual(pad.scope, "main")
+            XCTAssertNotNil(pad.frame(of: "set.build.queue.select"), "explicit refresh opens the queue editor, not just the inventory tab")
+        }
+    }
+
+    @MainActor func testSheetsRegisterControllerTargetsAndCancel() throws {
         NSApplication.shared.setActivationPolicy(.accessory)
         let stores = makeStores()
         let artwork = makeArtworkStore()
+        let pad = PadFocus()
+        var batchClosed = false
+        var recovery: MissingImgGuideContext?
+        var guideClosed = false
         stores.deviceStore.devices = [
             AppleDevice(id: "UDID-1", name: "Player iPhone", model: "iPhone 17 Pro", os: "27.0", reachable: true, transport: "wired")
         ]
         stores.deviceStore.installDevice = "UDID-1"
+        stores.deviceStore.checked = true
 
         var dualGame = LibraryGame(titleID: tidFast, name: "Mario Kart 8 Deluxe")
         dualGame.appPath = try makeMacApp(titleID: tidFast, name: "Mario Kart 8 Deluxe")
@@ -168,10 +218,11 @@ import XCTest
             stores: stores,
             appVersion: "1.5.0",
             onConfirmed: {},
-            close: {}
+            close: { batchClosed = true },
+            recoverImage: { recovery = $0 }
         )
         .environmentObject(stores.localizer)
-        .environmentObject(PadFocus())
+        .environmentObject(pad)
 
         let guideCtx = MissingImgGuideContext(
             game: dualGame,
@@ -194,16 +245,67 @@ import XCTest
             chooseImgURL: { nil },
             onResolvedImg: { _ in },
             onFallbackFullRebuild: {},
-            close: {}
+            close: { guideClosed = true }
         )
         .environmentObject(stores.localizer)
-        .environmentObject(PadFocus())
+        .environmentObject(pad)
 
-        for host in [
-            NSHostingView(rootView: AnyView(batchSheet)),
-            NSHostingView(rootView: AnyView(guideSheet)),
-            NSHostingView(rootView: AnyView(launcher.status(dualGame, prominent: true).environmentObject(stores.localizer))),
-        ] {
+        let batchHost = NSHostingView(rootView: AnyView(batchSheet))
+        let batchWindow = OffscreenWindow(size: NSSize(width: 720, height: 640))
+        batchWindow.contentView = batchHost
+        batchWindow.orderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        batchHost.layoutSubtreeIfNeeded()
+        let batchTargets = Set(pad.frames["batchRefresh", default: []].map(\.id))
+        XCTAssertTrue(batchTargets.contains("batchRefresh.game.\(dualGame.id.uuidString)"))
+        XCTAssertTrue(batchTargets.contains("batchRefresh.platform.mac.\(dualGame.id.uuidString)"))
+        XCTAssertTrue(batchTargets.contains("batchRefresh.platform.ios.\(dualGame.id.uuidString)"))
+        XCTAssertTrue(batchTargets.contains("batchRefresh.cancel"))
+        XCTAssertFalse(batchTargets.contains("batchRefresh.onlyFast"), "Fast-only selection has one meaningful refresh action")
+        pad.focused = "batchRefresh.game.\(dualGame.id.uuidString)"
+        XCTAssertTrue(PadKeyboardInput.handle(49, focus: pad, back: {}))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertNil(pad.frame(of: "batchRefresh.confirm"), "Space toggles the row instead of submitting the sheet")
+        _ = PadKeyboardInput.handle(49, focus: pad, back: {})
+        var missingImage = assessFast
+        missingImage.canFastRefreshIOS = false; missingImage.needsMissingImgGuideIOS = true; missingImage.hasUsableSeed = true
+        let recoveringAge = ToolsAge(older: [dualGame.id], assessments: [dualGame.id: missingImage])
+        batchWindow.contentView = NSHostingView(rootView: BatchRefreshSheet(library: library, toolsAge: recoveringAge,
+            stores: stores, onConfirmed: {}, close: { batchClosed = true }, recoverImage: { recovery = $0 })
+            .environmentObject(stores.localizer).environmentObject(pad))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        pad.focused = "batchRefresh.recover." + dualGame.id.uuidString
+        pad.activate()
+        XCTAssertEqual(recovery?.id, dualGame.id)
+        pad.show(default: "batchRefresh.cancel")
+        XCTAssertTrue(pad.cancel())
+        XCTAssertTrue(batchClosed)
+        batchWindow.orderOut(nil)
+
+        let guideHost = NSHostingView(rootView: AnyView(guideSheet))
+        let guideWindow = OffscreenWindow(size: NSSize(width: 720, height: 640))
+        guideWindow.contentView = guideHost
+        guideWindow.orderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        guideHost.layoutSubtreeIfNeeded()
+        let guideTargets = Set(pad.frames["imgGuide", default: []].map(\.id))
+        XCTAssertTrue(guideTargets.contains("imgGuide.choose"))
+        XCTAssertTrue(guideTargets.contains("imgGuide.folder"))
+        XCTAssertFalse(guideTargets.contains("imgGuide.pull"), "the initial empty device scan disables pulling")
+        stores.deviceStore.devices = [AppleDevice(id: "UDID-1", name: "Player iPhone", model: "iPhone 17 Pro", os: "27.0", reachable: true, transport: "wired")]
+        stores.deviceStore.installDevice = "UDID-1"
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        guideHost.layoutSubtreeIfNeeded()
+        XCTAssertTrue(pad.frames["imgGuide", default: []].contains { $0.id == "imgGuide.pull" }, "connecting a device makes pulling controller reachable")
+        XCTAssertTrue(guideTargets.contains("imgGuide.cancel"))
+        pad.show(default: "imgGuide.choose")
+        XCTAssertTrue(pad.cancel())
+        XCTAssertTrue(guideClosed)
+        guideWindow.orderOut(nil)
+
+        let statusHost = NSHostingView(rootView: AnyView(launcher.heroSingleRefreshButton(dualGame, compact: false).environmentObject(stores.localizer).environmentObject(pad)))
+        do {
+            let host = statusHost
             let win = OffscreenWindow(size: NSSize(width: 720, height: 640))
             win.contentView = host
             win.orderFront(nil)
@@ -301,15 +403,15 @@ import XCTest
         let toolsAge = ToolsAge(older: olderSet, assessments: assessments)
 
         let supported: [SupportedGame] = [
-            SupportedGame(titleID: "0400486024DEC000", name: "The Legend of Zelda: Ocarina of Time", edition: .switch2, version: "1.0.0", notes: "Shader and compatibility improvements updated in 1.5.0."),
+            SupportedGame(titleID: "0400486024DEC000", name: "The Legend of Zelda: Ocarina of Time", edition: .switch2, version: "1.0.0", notes: "Shader and compatibility improvements updated in 1.5.1."),
             SupportedGame(titleID: tidFast, name: "Mario Kart 8 Deluxe", edition: .switch1, version: "3.0.4", notes: "Timing and Metal rendering stability improvements in 1.5.0."),
-            SupportedGame(titleID: "01005CA01580E000", name: "Persona 5 Royal", edition: .switch1, version: "1.0.2", notes: "Rendering and stability improvements updated in 1.5.0."),
+            SupportedGame(titleID: "01005CA01580E000", name: "Persona 5 Royal", edition: .switch1, version: "1.0.2", notes: "Rendering and stability improvements updated in 1.5.1."),
             SupportedGame(titleID: tidFull, name: "Metroid Prime Remastered", edition: .switch1, version: "1.1.0", notes: "Compatibility improvements shipped in 1.4.0."),
             SupportedGame(titleID: "0100E65002BB8000", name: "Stardew Valley", edition: .switch1, version: "1.6.15", notes: "Playable on Mac and iOS."),
         ]
-        XCTAssertEqual(GameUpdateCatalog.catalogVersion(for: "0400486024DEC000"), "1.5.0")
+        XCTAssertEqual(GameUpdateCatalog.catalogVersion(for: "0400486024DEC000"), "1.5.1")
         XCTAssertEqual(GameUpdateCatalog.catalogVersion(for: tidFast), "1.5.0")
-        XCTAssertEqual(GameUpdateCatalog.catalogVersion(for: "01005CA01580E000"), "1.5.0")
+        XCTAssertEqual(GameUpdateCatalog.catalogVersion(for: "01005CA01580E000"), "1.5.1")
         XCTAssertEqual(GameUpdateCatalog.catalogVersion(for: tidFull), "1.4.0")
         XCTAssertNil(GameUpdateCatalog.catalogVersion(for: "0100E65002BB8000"))
         XCTAssertNil(GameUpdateCatalog.catalogVersion(for: "0100D9F01D474000"))
@@ -318,6 +420,7 @@ import XCTest
             let root = view
                 .environmentObject(PadFocus())
                 .environmentObject(stores.localizer)
+                .environment(\.selectionArtworkDirectory, library.artworkDirectory)
                 .launcherDropdownHost()
                 .frame(width: size.width, height: size.height)
                 .background(LauncherPalette.background)
@@ -343,7 +446,7 @@ import XCTest
 
         let guideCtx = MissingImgGuideContext(game: mk8, assessment: assessMK8)
         let langs = captureDir == nil ? ["en", "zh"] : ["zh", "en", "ja"]
-        let appearances = captureDir == nil ? [false] : [true, false]
+        let appearances = [false]   // the launcher is dark only (#1458)
 
         for code in langs {
             stores.localizer.lang = Lang(code)
@@ -380,6 +483,10 @@ import XCTest
                     light: light,
                     size: sheetSize
                 )
+                stores.build.sharedAppDataSources = {
+                    [oot, mk8, stardew].map { TransferSource(titleID: $0.titleID, name: $0.name, archive: "/unused") }
+                }
+                try renderAndCapture("send-selected-\(code)", SendSelectedSheet(mode: .device, build: stores.build, close: {}), light: light, size: sheetSize)
                 try renderAndCapture(
                     "supported-games-\(code)",
                     SupportedGamesSheet(
@@ -500,5 +607,159 @@ import XCTest
         XCTAssertEqual(batchTargets.first?.id, game.id)
         XCTAssertEqual(batchTargets.first?.hasMac, false)
         XCTAssertEqual(batchTargets.first?.hasIOS, true)
+    }
+
+    func testStardewPathBAppearsInRebuildGroupAndSingleRefreshNotMarkedFast() throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let stores = makeStores()
+        let artwork = makeArtworkStore()
+        let pad = PadFocus()
+        stores.dependencies.checked = true
+        stores.deviceStore.devices = [
+            AppleDevice(id: "UDID-PATHB", name: "Player iPhone", model: "iPhone 17 Pro", os: "27.0", reachable: true, transport: "wired")
+        ]
+        stores.deviceStore.installDevice = "UDID-PATHB"
+
+        let shellRoot = temporary.appendingPathComponent("shell-pathb").path
+        let stardewTID = "0100E65002BB8000"
+        let balatroTID = "0100CD801CE5E000"
+        for tid in [stardewTID, balatroTID] {
+            let fwDir = ShellInstall.mirroredFramework(root: shellRoot, titleID: tid)
+            try fm.createDirectory(atPath: fwDir, withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: URL(fileURLWithPath: fwDir + "/game.manifest.json"))
+            try Data("bin".utf8).write(to: URL(fileURLWithPath: fwDir + "/DmGame" + tid))
+        }
+        testDefaults.set(shellRoot, forKey: "shellRoot")
+
+        let repo = temporary.appendingPathComponent("repo-pathb").path
+        let engine = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("engine").path
+        let nvnDir = repo + "/dm/gfx/nvn"
+        try fm.createDirectory(atPath: nvnDir, withIntermediateDirectories: true)
+        try "#define DMSH_CHAIN \"108c5f92c3c4\"\n".write(toFile: nvnDir + "/dmsh_chain.h", atomically: true, encoding: .utf8)
+        let gamesDst = repo + "/dm/games"
+        try fm.createDirectory(atPath: gamesDst, withIntermediateDirectories: true)
+        try fm.copyItem(atPath: engine + "/dm/games/" + stardewTID.lowercased(), toPath: gamesDst + "/" + stardewTID.lowercased())
+
+        let seedRoot = temporary.appendingPathComponent("seeds-pathb").path
+        let outDir = temporary.appendingPathComponent("out-pathb").path
+        let stardewSeed = BuildSeedCache.seedDirectory(for: stardewTID, seedRoot: seedRoot)
+        try fm.createDirectory(atPath: stardewSeed + "/ExeFS", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: stardewSeed + "/shader/pkg", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: stardewSeed + "/shader/tables", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: stardewSeed + "/shader/ios", withIntermediateDirectories: true)
+        try Data("bin".utf8).write(to: URL(fileURLWithPath: stardewSeed + "/ExeFS/main"))
+        try Data("c1".utf8).write(to: URL(fileURLWithPath: stardewSeed + "/shader/tables/c1_full.tsv"))
+        try Data("cb".utf8).write(to: URL(fileURLWithPath: stardewSeed + "/shader/tables/cb_extent.tsv"))
+        try Data("old".utf8).write(to: URL(fileURLWithPath: stardewSeed + "/shader/ios/b-aaaaaaaaaaaa.img"))
+        try JSONEncoder().encode(BuildSeedRecord(titleID: stardewTID, baseTitleID: stardewTID, appName: "Stardew Valley", gfxAPI: "nvn", chain: "aaaaaaaaaaaa", profileID: stardewTID.lowercased()))
+            .write(to: URL(fileURLWithPath: stardewSeed + "/seed.json"))
+
+        let stardewImg = outDir + "/games/Stardew Valley/Stardew Valley.img"
+        try fm.createDirectory(atPath: (stardewImg as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try Data("img".utf8).write(to: URL(fileURLWithPath: stardewImg))
+
+        let stardewAssess = GameUpdateCatalog.assess(
+            titleID: stardewTID,
+            isMarkedOlder: true,
+            hasMacBuild: false,
+            macAppPath: "",
+            hasIOSBuild: true,
+            hasReadableSourceInputs: false,
+            outDir: outDir,
+            gameName: "Stardew Valley",
+            appVersion: "1.5.1",
+            gitSpecificChanged: false,
+            seedRoot: seedRoot,
+            repoPath: repo
+        )
+        XCTAssertFalse(stardewAssess.canFastRefreshIOS)
+        XCTAssertTrue(stardewAssess.canSeedRefreshIOS)
+        XCTAssertTrue(stardewAssess.needsShaderRebuildIOS)
+        XCTAssertFalse(stardewAssess.missingOriginalPackage)
+
+        let balatroAssess = GameRefreshAssessment(
+            heroState: .generalSync(fast: true),
+            hasSpecificUpdate: false,
+            versionLabel: "1.5.1",
+            canFastRefreshMac: false,
+            canFastRefreshIOS: true,
+            needsMissingImgGuideIOS: false,
+            missingOriginalPackage: false,
+            hasUsableSeed: true
+        )
+
+        var balatro = LibraryGame(titleID: balatroTID, name: "Balatro")
+        balatro.iosAppPath = shellRoot
+        balatro.hasShellFramework = true
+        balatro.outputDirectory = outDir
+
+        var stardew = LibraryGame(titleID: stardewTID, name: "Stardew Valley")
+        stardew.iosAppPath = shellRoot
+        stardew.hasShellFramework = true
+        stardew.outputDirectory = outDir
+
+        let library = GameLibrary(file: temporary.appendingPathComponent("library-pathb.json"))
+        library.applicationFolders = []
+        library.upsert(balatro)
+        library.upsert(stardew)
+        library.selectedID = stardew.id
+
+        let toolsAge = ToolsAge(
+            older: [balatro.id, stardew.id],
+            assessments: [balatro.id: balatroAssess, stardew.id: stardewAssess]
+        )
+
+        // 1. BatchRefreshSheet: mixed selection exposes "onlyFast" containing only Balatro (never Stardew)
+        let batchView = BatchRefreshSheet(
+            library: library,
+            toolsAge: toolsAge,
+            stores: stores,
+            appVersion: "1.5.1",
+            onConfirmed: {},
+            close: {}
+        )
+        let host = NSHostingView(rootView: batchView.environmentObject(stores.localizer).environmentObject(pad))
+        let win = OffscreenWindow(size: NSSize(width: 680, height: 600))
+        win.contentView = host
+        win.orderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNotNil(pad.frame(of: "batchRefresh.onlyFast"), "Mixed pure-fast + shader-rebuild batch must offer fast-only action")
+        pad.focused = "batchRefresh.onlyFast"
+        pad.activate()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertEqual(stores.queue.entries.map(\.titleID), [balatroTID], "Fast-only must exclude shader-rebuild games")
+        stores.queue.prepareForRefreshBatch()
+
+        // Confirm all selected -> Balatro ordered first (pure fast), Stardew second (seed + rebuildsShaders)
+        pad.focused = "batchRefresh.confirm"
+        pad.activate()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        win.orderOut(nil)
+        XCTAssertEqual(stores.queue.entries.map(\.titleID), [balatroTID, stardewTID])
+        XCTAssertTrue(stores.queue.entries[0].fastRefresh)
+        XCTAssertFalse(stores.queue.entries[0].rebuildsShaders)
+        XCTAssertTrue(stores.queue.entries[1].fastRefresh)
+        XCTAssertTrue(stores.queue.entries[1].rebuildsShaders)
+        XCTAssertEqual(stores.queue.entries[1].inputSummary { $0 }, "queue.seedRebuildSummary")
+        stores.queue.prepareForRefreshBatch()
+
+        // 2. Single-game hero button & note for Stardew Path B
+        let launcher = LauncherView(
+            stores: stores,
+            library: library,
+            performStartupChecks: false,
+            olderTools: [stardew.id],
+            toolsAssessments: [stardew.id: stardewAssess],
+            artworkStore: artwork
+        )
+        XCTAssertEqual(launcher.heroRefreshNote(for: stardew), stores.localizer.t("library.refresh.noteShaderRebuild"))
+        launcher.enqueueSingleGameRefresh(stardew, assessment: stardewAssess, externalIOSImgPath: nil)
+        XCTAssertEqual(stores.queue.entries.count, 1)
+        XCTAssertTrue(stores.queue.entries[0].fastRefresh)
+        XCTAssertTrue(stores.queue.entries[0].rebuildsShaders)
     }
 }

@@ -10,6 +10,7 @@ import NXModel
         game: LibraryGame,
         target: String,
         fastRefresh: Bool,
+        rebuildsShaders: Bool = false,
         externalImgPath: String? = nil,
         batch: UUID,
         stores: LauncherStores,
@@ -19,10 +20,12 @@ import NXModel
         let isMac = normalizedTarget == BuildTarget.mac
         let outDir = ToolsAge.resolvedOutputDirectory(for: game, libraryFolder: libraryFolder)
         let exportsOneGame = stores.build.exportsOneGame
+        let exportsFramework = stores.build.exportsFramework
         let exportsIPA = stores.deviceStore.exportIPA
         let installDevice = stores.deviceStore.installDevice
-        let packageAfter = !isMac && !exportsOneGame
+        let packageAfter = !isMac && !exportsOneGame && !exportsFramework
         let entryExportIPA: Bool? = isMac ? nil : exportsIPA
+        let entryExportFramework: Bool? = (!isMac && exportsIPA) ? (exportsFramework ? true : false) : nil
         let destName: String? = (isMac || exportsIPA || installDevice.isEmpty)
             ? nil
             : stores.deviceStore.deviceName(installDevice)
@@ -39,19 +42,103 @@ import NXModel
             batch: batch,
             packageAfter: packageAfter,
             exportIPA: entryExportIPA,
+            exportFramework: entryExportFramework,
             destinationName: destName
         )
         entry.fastRefresh = fastRefresh
+        entry.rebuildsShaders = fastRefresh && rebuildsShaders
+        entry.upstream = .nxnative
         entry.locksTarget = true
-        entry.existingAppPath = (isMac && !game.appPath.isEmpty) ? game.appPath : nil
+        entry.existingAppPath = isMac ? game.nxnativeMacBuildForRefresh?.appPath : nil
         entry.externalImgPath = isMac ? nil : externalImgPath
+        entry.archivePath = (isMac || game.archivePath.isEmpty) ? nil : game.archivePath
         return entry
     }
 
     static func orderedEntries(_ entries: [QueueEntry]) -> [QueueEntry] {
-        let fast = entries.filter(\.fastRefresh)
+        let pureFast = entries.filter { $0.fastRefresh && !$0.rebuildsShaders }
+        let seedRebuild = entries.filter { $0.fastRefresh && $0.rebuildsShaders }
         let full = entries.filter { !$0.fastRefresh }
-        return fast + full
+        return pureFast + seedRebuild + full
+    }
+
+    static func refreshPlatforms(for game: LibraryGame, shellRoot: String) -> (hasMac: Bool, hasIOS: Bool) {
+        let hasMac = game.nxnativeMacBuildForRefresh != nil
+        let hasIOS = game.hasIOSBuild(shellRoot: shellRoot)
+        if hasMac || hasIOS {
+            return (hasMac, hasIOS)
+        }
+        guard game.sortedMacBuilds.isEmpty else {
+            return (false, false)
+        }
+        return game.lastTarget == BuildTarget.mac ? (true, false) : (false, true)
+    }
+
+    static func singleGameEntries(
+        for game: LibraryGame,
+        assessment: GameRefreshAssessment?,
+        externalIOSImgPath: String?,
+        stores: LauncherStores,
+        libraryFolder: String
+    ) -> [QueueEntry] {
+        let batch = UUID()
+        var entries: [QueueEntry] = []
+        let hasMac = game.nxnativeMacBuildForRefresh != nil
+        let hasIOS = game.hasIOSBuild(shellRoot: stores.build.shellCachePath)
+
+        if hasMac {
+            let useSeedMac = assessment?.canSeedRefreshMac == true
+            let rebuildMac = assessment?.needsShaderRebuildMac == true
+            if useSeedMac || assessment?.missingOriginalPackage != true {
+                entries.append(makeEntry(
+                    game: game,
+                    target: BuildTarget.mac,
+                    fastRefresh: useSeedMac,
+                    rebuildsShaders: rebuildMac,
+                    externalImgPath: nil,
+                    batch: batch,
+                    stores: stores,
+                    libraryFolder: libraryFolder
+                ))
+            }
+        }
+
+        if hasIOS {
+            let useSeedIOS = (assessment?.canSeedRefreshIOS == true) || externalIOSImgPath != nil
+            let rebuildIOS = useSeedIOS && ((assessment?.needsShaderRebuildIOS == true) || (externalIOSImgPath != nil && assessment?.canFastRefreshIOS != true))
+            if useSeedIOS || assessment?.missingOriginalPackage != true {
+                entries.append(makeEntry(
+                    game: game,
+                    target: BuildTarget.ios,
+                    fastRefresh: useSeedIOS,
+                    rebuildsShaders: rebuildIOS,
+                    externalImgPath: externalIOSImgPath,
+                    batch: batch,
+                    stores: stores,
+                    libraryFolder: libraryFolder
+                ))
+            }
+        }
+
+        if !hasMac && !hasIOS {
+            guard game.sortedMacBuilds.isEmpty else { return [] }
+            let m = stores.build
+            if !game.inputs["base", default: []].isEmpty || game.inputs[GameLibrary.folderInput] != nil {
+                var fallbackEntry = QueueEntry(
+                    game: game,
+                    engineID: stores.engineSync.selection.engineID,
+                    target: m.target,
+                    batch: batch,
+                    packageAfter: m.target != BuildTarget.mac && !m.exportsOneGame && !m.exportsFramework,
+                    exportIPA: (m.target != BuildTarget.mac && m.exportsShell) ? true : nil,
+                    exportFramework: m.exportsFramework ? true : nil
+                )
+                fallbackEntry.upstream = .nxnative
+                entries.append(fallbackEntry)
+            }
+        }
+
+        return orderedEntries(entries)
     }
 }
 
@@ -70,8 +157,15 @@ struct BatchRefreshSheet: View {
         let hasIOS: Bool
         let canFastMac: Bool
         let canFastIOS: Bool
+        let canSeedMac: Bool
+        let canSeedIOS: Bool
+        let needsShaderRebuildMac: Bool
+        let needsShaderRebuildIOS: Bool
         let disabledMac: Bool
+        /// The iPhone and iPad side cannot be refreshed: its package is missing, or the engine builds for the Mac only (nxkit).
         let disabledIOS: Bool
+        /// The iPhone and iPad side lacks its original package (the hint under the row).
+        var missingIOSPackage = false
         let externalIOSImgPath: String?
 
         var id: UUID { game.id }
@@ -81,11 +175,30 @@ struct BatchRefreshSheet: View {
         }
 
         var showsMissingPackageHint: Bool {
-            (hasMac && disabledMac) || (hasIOS && disabledIOS)
+            (hasMac && disabledMac) || (hasIOS && missingIOSPackage)
         }
 
         var showsMissingImgHint: Bool {
-            !disabledMac && hasIOS && disabledIOS && assessment.hasUsableSeed && assessment.needsMissingImgGuideIOS && externalIOSImgPath == nil
+            hasIOS && assessment.hasUsableSeed && assessment.needsMissingImgGuideIOS && externalIOSImgPath == nil
+        }
+
+        func shaderRebuildHint(_ t: (String) -> String) -> String? {
+            if hasMac && hasIOS {
+                if needsShaderRebuildMac && needsShaderRebuildIOS {
+                    return t("batchRefresh.shaderRebuildHint")
+                }
+                if needsShaderRebuildMac {
+                    return String(format: t("batchRefresh.platformShaderRebuildHint"), t("batchRefresh.platformMac"))
+                }
+                if needsShaderRebuildIOS {
+                    return String(format: t("batchRefresh.platformShaderRebuildHint"), t("batchRefresh.platformIOS"))
+                }
+                return nil
+            }
+            if (hasMac && needsShaderRebuildMac) || (hasIOS && needsShaderRebuildIOS) {
+                return t("batchRefresh.shaderRebuildHint")
+            }
+            return nil
         }
 
         var enabledTargets: [String] {
@@ -99,8 +212,11 @@ struct BatchRefreshSheet: View {
     private struct PlannedItem {
         let game: LibraryGame
         let target: String
-        let fastRefresh: Bool
+        let usesSeed: Bool
+        let rebuildsShaders: Bool
         let externalImgPath: String?
+
+        var isPureFast: Bool { usesSeed && !rebuildsShaders }
     }
 
     @ObservedObject var library: GameLibrary
@@ -109,11 +225,14 @@ struct BatchRefreshSheet: View {
     var appVersion: String = AppUpdateStore.appVersion
     let onConfirmed: () -> Void
     let close: () -> Void
+    var recoverImage: (MissingImgGuideContext) -> Void = { _ in }
 
     @EnvironmentObject var loc: Localizer
+    @EnvironmentObject private var pad: PadFocus
     @State private var selected: Set<PlatformSelection> = []
     @State private var didSeedSelection = false
     @State private var externalDriveImages: [UUID: String] = [:]
+    @State private var icons: [UUID: NSImage] = [:]
     @State private var driveScanGeneration = 0
 
     private var baseVersion: String {
@@ -142,21 +261,20 @@ struct BatchRefreshSheet: View {
                 return nil
             }
 
-            var hasMac = game.isReady
-            var hasIOS = game.hasIOSBuild(shellRoot: stores.build.shellCachePath)
-            if !hasMac && !hasIOS {
-                if game.lastTarget == BuildTarget.mac {
-                    hasMac = true
-                } else {
-                    hasIOS = true
-                }
-            }
+            let platforms = RefreshQueueBuilder.refreshPlatforms(for: game, shellRoot: stores.build.shellCachePath)
+            let hasMac = platforms.hasMac
+            let hasIOS = platforms.hasIOS
 
             let extImg = externalDriveImages[game.id]
             let canFastMac = hasMac && assessment.canFastRefreshMac
-            let canFastIOS = hasIOS && (assessment.canFastRefreshIOS || (assessment.needsMissingImgGuideIOS && extImg != nil))
-            let disabledMac = hasMac && !canFastMac && assessment.missingOriginalPackage
-            let disabledIOS = hasIOS && !canFastIOS && assessment.missingOriginalPackage
+            let canFastIOS = hasIOS && assessment.canFastRefreshIOS
+            let canSeedMac = hasMac && (assessment.canFastRefreshMac || assessment.canSeedRefreshMac)
+            let canSeedIOS = hasIOS && (assessment.canFastRefreshIOS || assessment.canSeedRefreshIOS || (assessment.needsMissingImgGuideIOS && extImg != nil))
+            let needsShaderRebuildMac = hasMac && assessment.needsShaderRebuildMac
+            let needsShaderRebuildIOS = hasIOS && (assessment.needsShaderRebuildIOS || (assessment.needsMissingImgGuideIOS && extImg != nil && !assessment.canFastRefreshIOS))
+            let disabledMac = hasMac && !canSeedMac && assessment.missingOriginalPackage
+            let missingIOSPackage = hasIOS && !canSeedIOS && assessment.missingOriginalPackage
+            let disabledIOS = missingIOSPackage || (hasIOS && stores.build.isMacOnlyUpstreamSelected)
 
             return CandidateRow(
                 game: game,
@@ -165,8 +283,13 @@ struct BatchRefreshSheet: View {
                 hasIOS: hasIOS,
                 canFastMac: canFastMac,
                 canFastIOS: canFastIOS,
+                canSeedMac: canSeedMac,
+                canSeedIOS: canSeedIOS,
+                needsShaderRebuildMac: needsShaderRebuildMac,
+                needsShaderRebuildIOS: needsShaderRebuildIOS,
                 disabledMac: disabledMac,
                 disabledIOS: disabledIOS,
+                missingIOSPackage: missingIOSPackage,
                 externalIOSImgPath: extImg
             )
         }
@@ -191,7 +314,8 @@ struct BatchRefreshSheet: View {
                 list.append(PlannedItem(
                     game: row.game,
                     target: BuildTarget.mac,
-                    fastRefresh: row.canFastMac,
+                    usesSeed: row.canSeedMac,
+                    rebuildsShaders: row.needsShaderRebuildMac,
                     externalImgPath: nil
                 ))
             }
@@ -199,7 +323,8 @@ struct BatchRefreshSheet: View {
                 list.append(PlannedItem(
                     game: row.game,
                     target: BuildTarget.ios,
-                    fastRefresh: row.canFastIOS,
+                    usesSeed: row.canSeedIOS,
+                    rebuildsShaders: row.needsShaderRebuildIOS,
                     externalImgPath: row.externalIOSImgPath
                 ))
             }
@@ -208,70 +333,115 @@ struct BatchRefreshSheet: View {
     }
 
     private var selectedFastCount: Int {
-        plannedItems.filter(\.fastRefresh).count
+        plannedItems.filter(\.isPureFast).count
     }
 
     private var selectedFullCount: Int {
-        plannedItems.filter { !$0.fastRefresh }.count
+        plannedItems.filter { !$0.isPureFast }.count
     }
 
     private var totalSelectedCount: Int {
         plannedItems.count
     }
 
+    private var firstPadTarget: String {
+        rows.first(where: { !$0.enabledTargets.isEmpty }).map { "batchRefresh.game.\($0.id.uuidString)" } ?? "batchRefresh.cancel"
+    }
+
+    private var maxSheetHeight: CGFloat {
+        min(720, (NSScreen.main?.visibleFrame.height ?? 800) - 80)
+    }
+
+    private var iconLoadKey: String {
+        let entries = rows.map { "\($0.id.uuidString)|\($0.game.titleID)|\($0.game.appPath)|\($0.game.inputs["base"]?.first ?? "")" }
+        return loc.lang.code + "\n" + entries.joined(separator: "\n")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
-                .padding(.horizontal, 30)
-                .padding(.top, 26)
-                .padding(.bottom, 18)
+                .padding(.horizontal, DSSheetInsets.horizontal)
+                .padding(.top, DSSheetInsets.vertical)
+                .padding(.bottom, DSSheetInsets.gap)
 
-            ScrollView {
-                if rows.isEmpty {
-                    Text(loc.t("batchRefresh.empty"))
-                        .font(.manrope(14))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 30)
-                        .padding(.vertical, 28)
-                } else {
-                    VStack(alignment: .leading, spacing: 20) {
-                        if !fastRows.isEmpty {
-                            groupSection(
-                                title: loc.t("batchRefresh.groupFast"),
-                                symbol: "bolt.fill",
-                                symbolColor: LauncherPalette.ready,
-                                items: fastRows
-                            )
+            ScrollViewReader { proxy in
+                ScrollView {
+                    if rows.isEmpty {
+                        Text(loc.t("batchRefresh.empty"))
+                            .font(DS.Font.body)
+                            .foregroundStyle(DS.Color.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, DSSheetInsets.horizontal)
+                            .padding(.vertical, DS.Space.l)
+                    } else {
+                        VStack(alignment: .leading, spacing: DS.Space.l) {
+                            if !fastRows.isEmpty {
+                                groupSection(
+                                    title: loc.t("batchRefresh.groupFast"),
+                                    symbol: "bolt.fill",
+                                    items: fastRows
+                                )
+                            }
+                            if !fullRows.isEmpty {
+                                groupSection(
+                                    title: loc.t("batchRefresh.groupFull"),
+                                    symbol: "arrow.triangle.2.circlepath",
+                                    items: fullRows
+                                )
+                            }
                         }
-                        if !fullRows.isEmpty {
-                            groupSection(
-                                title: loc.t("batchRefresh.groupFull"),
-                                symbol: "arrow.triangle.2.circlepath",
-                                symbolColor: LauncherPalette.notice,
-                                items: fullRows
-                            )
-                        }
+                        .padding(.horizontal, DSSheetInsets.horizontal)
+                        .padding(.top, DS.Space.xxs)
+                        .padding(.bottom, DSSheetInsets.gap)
                     }
-                    .padding(.horizontal, 30)
-                    .padding(.bottom, 20)
+                }
+                .onChange(of: pad.focused) { id in
+                    if let id, id.hasPrefix("batchRefresh.game.") || id.hasPrefix("batchRefresh.platform.") || id.hasPrefix("batchRefresh.recover.") {
+                        proxy.scrollTo(id, anchor: .center)
+                    }
                 }
             }
 
-            Divider().opacity(0.3)
-
             footerSection
-                .padding(.horizontal, 30)
-                .padding(.vertical, 16)
+                .padding(.horizontal, DSSheetInsets.horizontal)
+                .padding(.top, DSSheetInsets.gap)
+                .padding(.bottom, DSSheetInsets.vertical)
         }
         .frame(width: 680)
-        .frame(maxHeight: min(720, (NSScreen.main?.visibleFrame.height ?? 800) - 80))
-        .background(LauncherPalette.background)
-        .launcherAppearance()
-        .tint(LauncherPalette.accent)
+        .frame(minHeight: min(420, maxSheetHeight), maxHeight: maxSheetHeight)
+        .dsSheetSurface()
+        .background(PadKeyboardInput(focus: pad, scope: "batchRefresh", back: close))
+        .environment(\.padRingStyle, .hug)
+        .padScope("batchRefresh", pad)
+        .task(id: iconLoadKey) {
+            let games = rows.map(\.game)
+            let banners = library.artworkDirectory
+            let language = loc.lang.code
+            let fallbackKeys = library.keysFile()
+            var loaded: [UUID: NSImage] = [:]
+            for game in games {
+                guard !Task.isCancelled else { return }
+                if let image = await GameLibrary.loadAppIcon(
+                    for: game,
+                    banners: banners,
+                    language: language,
+                    fallbackKeys: fallbackKeys,
+                    maxPixel: ArtworkImages.iconPixels
+                ) {
+                    loaded[game.id] = image
+                }
+            }
+            guard !Task.isCancelled else { return }
+            icons = loaded
+        }
         .onAppear {
+            pad.scope = "batchRefresh"
             seedSelectionIfNeeded()
             scanExternalDriveIfNeeded()
+            if pad.visible {
+                let target = firstPadTarget
+                DispatchQueue.main.async { pad.show(default: target) }
+            }
         }
         .onDisappear {
             driveScanGeneration &+= 1
@@ -279,46 +449,29 @@ struct BatchRefreshSheet: View {
     }
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(loc.t("batchRefresh.title"))
-                    .font(.manrope(26, .heavy))
-                    .tracking(-0.5)
-                Text(String(format: loc.t("batchRefresh.versionBadge"), baseVersion))
-                    .font(.manrope(12, .bold))
-                    .foregroundStyle(LauncherPalette.accent)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(LauncherPalette.ink(0.08), in: Capsule())
-                    .overlay(Capsule().strokeBorder(LauncherPalette.ink(0.16)))
-            }
-            Text(loc.t("batchRefresh.subtitle"))
-                .font(.manrope(13))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+        DSSheetHeader(title: loc.t("batchRefresh.title"), message: loc.t("batchRefresh.subtitle"))
+            .help(String(format: loc.t("batchRefresh.versionBadge"), baseVersion))
     }
 
-    private func groupSection(title: String, symbol: String, symbolColor: Color, items: [CandidateRow]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 7) {
+    /// A group of games (fast refresh, full rebuild): its symbol and title as the section header over one card of rows.
+    private func groupSection(title: String, symbol: String, items: [CandidateRow]) -> some View {
+        VStack(alignment: .leading, spacing: DS.Space.xs) {
+            HStack(spacing: DS.Space.xs) {
                 Image(systemName: symbol)
                     .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(symbolColor)
+                    .foregroundStyle(DS.Color.symbolDefault)
                 Text(title)
-                    .font(.manrope(13, .bold))
-                    .foregroundStyle(LauncherPalette.secondaryText)
+                    .font(DS.Font.headline)
+                    .foregroundStyle(DS.Color.textSecondary)
             }
-            VStack(spacing: 0) {
+            .padding(.leading, DS.Space.xxs)
+            .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+            DSSection("") {
                 ForEach(Array(items.enumerated()), id: \.element.id) { index, row in
-                    if index > 0 {
-                        Divider().opacity(0.25).padding(.leading, 16)
-                    }
+                    if index > 0 { DSRowDivider() }
                     candidateRowView(row)
                 }
             }
-            .background(LauncherPalette.card, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(LauncherPalette.cardBorder))
         }
     }
 
@@ -329,36 +482,35 @@ struct BatchRefreshSheet: View {
         let partialOn = !checkedTargets.isEmpty && !allOn
         let checkSymbol = allOn ? "checkmark.square.fill" : (partialOn ? "minus.square.fill" : "square")
 
-        return HStack(alignment: .center, spacing: 12) {
+        return HStack(alignment: .center, spacing: DS.Space.s) {
             Button { toggleRow(row) } label: {
-                HStack(alignment: .center, spacing: 11) {
+                HStack(alignment: .center, spacing: DS.Space.s) {
                     Image(systemName: checkSymbol)
                         .font(.system(size: 17))
-                        .foregroundStyle((allOn || partialOn) ? LauncherPalette.ready : .secondary)
+                        .foregroundStyle((allOn || partialOn) ? DS.Color.symbolAccent : DS.Color.symbolDefault)
                         .opacity(enabled.isEmpty ? 0.35 : 1)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
+                    Group {
+                        if let icon = icons[row.id] { Image(nsImage: icon).resizable().scaledToFill() }
+                        else {
+                            Image(systemName: "gamecontroller.fill").foregroundStyle(DS.Color.symbolDefault)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity).background(DS.Color.surfaceRaised)
+                        }
+                    }.frame(width: DS.Control.thumbnail, height: DS.Control.thumbnail).clipShape(RoundedRectangle(cornerRadius: DS.Radius.chip)).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                        HStack(spacing: DS.Space.xs) {
                             Text(row.game.displayName(loc.lang))
-                                .font(.manrope(14, .semibold))
-                                .foregroundStyle(LauncherPalette.text)
-                                .lineLimit(1)
-                            if row.assessment.hasSpecificUpdate {
-                                Text(String(format: loc.t("library.refresh.badgeVersion"), row.assessment.versionLabel))
-                                    .font(.manrope(11, .semibold))
-                                    .foregroundStyle(LauncherPalette.notice)
-                                    .lineLimit(1)
-                            }
+                                .font(DS.Font.bodyStrong)
+                                .foregroundStyle(DS.Color.textPrimary)
+                                .lineLimit(2).multilineTextAlignment(.leading)
+                                .help(row.assessment.hasSpecificUpdate ? String(format: loc.t("library.refresh.badgeVersion"), row.assessment.versionLabel) : "")
+
                         }
                         if row.showsMissingImgHint {
-                            Text(loc.t("batchRefresh.missingImg"))
-                                .font(.manrope(11.5))
-                                .foregroundStyle(LauncherPalette.building)
-                                .fixedSize(horizontal: false, vertical: true)
+                            warning(loc.t("batchRefresh.missingImg"))
                         } else if row.showsMissingPackageHint {
-                            Text(loc.t("batchRefresh.missingPackage"))
-                                .font(.manrope(11.5))
-                                .foregroundStyle(LauncherPalette.building)
-                                .fixedSize(horizontal: false, vertical: true)
+                            warning(loc.t("batchRefresh.missingPackage"))
+                        } else if let shaderHint = row.shaderRebuildHint(loc.t) {
+                            warning(shaderHint)
                         }
                     }
                 }
@@ -368,11 +520,14 @@ struct BatchRefreshSheet: View {
             .buttonStyle(.plain)
             .disabled(enabled.isEmpty)
 
-            HStack(spacing: 8) {
+
+            VStack(alignment: .trailing, spacing: 8) {
+              HStack(spacing: 8) {
                 if row.hasMac {
                     platformTogglePill(
                         label: loc.t("batchRefresh.platformMac"),
                         symbol: "desktopcomputer",
+                        id: "batchRefresh.platform.mac.\(row.id.uuidString)",
                         isOn: !row.disabledMac && selected.contains(PlatformSelection(gameID: row.id, target: BuildTarget.mac)),
                         isFast: row.canFastMac,
                         disabled: row.disabledMac
@@ -384,6 +539,7 @@ struct BatchRefreshSheet: View {
                     platformTogglePill(
                         label: loc.t("batchRefresh.platformIOS"),
                         symbol: "iphone",
+                        id: "batchRefresh.platform.ios.\(row.id.uuidString)",
                         isOn: !row.disabledIOS && selected.contains(PlatformSelection(gameID: row.id, target: BuildTarget.ios)),
                         isFast: row.canFastIOS,
                         disabled: row.disabledIOS
@@ -391,65 +547,82 @@ struct BatchRefreshSheet: View {
                         togglePlatform(gameID: row.id, target: BuildTarget.ios)
                     }
                 }
+              }
+              if row.showsMissingImgHint {
+                Button(loc.t("imgGuide.chooseImgBtn")) { recoverImage(.init(game: row.game, assessment: row.assessment)) }
+                    .buttonStyle(DSRowButtonStyle())
+                    .padTarget("batchRefresh.recover." + row.id.uuidString, scope: "batchRefresh") {
+                        recoverImage(.init(game: row.game, assessment: row.assessment))
+                    }
+              }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, DS.Space.s)
+        .padding(.vertical, DS.Space.xs)
+        .frame(minHeight: 56)
+        .padTarget("batchRefresh.game.\(row.id.uuidString)", scope: "batchRefresh", radius: DS.Radius.chip, enabled: !enabled.isEmpty) { toggleRow(row) }
+    }
+
+    /// Why a game cannot be refreshed fast: the warning symbol and the text in the row's secondary style.
+    private func warning(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: DS.Space.xxs) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10, weight: .semibold)).foregroundStyle(DS.Color.statusWarning)
+                .accessibilityHidden(true)
+            Text(text).font(DS.Font.callout).foregroundStyle(DS.Color.textSecondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func platformTogglePill(
         label: String,
         symbol: String,
+        id: String,
         isOn: Bool,
         isFast: Bool,
         disabled: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: DS.Space.xxs) {
                 Image(systemName: isOn ? "checkmark.square.fill" : "square")
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(isOn ? LauncherPalette.ready : LauncherPalette.secondaryText)
+                    .foregroundStyle(isOn ? DS.Color.symbolAccent : DS.Color.symbolDefault)
                 Image(systemName: symbol)
                     .font(.system(size: 11))
-                    .foregroundStyle(LauncherPalette.secondaryText)
+                    .foregroundStyle(DS.Color.symbolDefault)
                 Text(label)
-                    .font(.manrope(12.5, .semibold))
-                    .foregroundStyle(LauncherPalette.text)
+                    .font(DS.Font.bodyStrong)
+                    .foregroundStyle(DS.Color.textPrimary)
                     .lineLimit(1)
                 if isFast {
                     Image(systemName: "bolt.fill")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(LauncherPalette.ready)
+                        .foregroundStyle(DS.Color.symbolDefault)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(isOn ? LauncherPalette.selectedFill : LauncherPalette.ink(0.04), in: Capsule())
-            .overlay(Capsule().strokeBorder(isOn ? LauncherPalette.selectedBorder : LauncherPalette.secondaryBorder))
+            .padding(.horizontal, DS.Space.s)
+            .frame(height: 30)
+            .background(DS.Color.surfaceRaised, in: Capsule())
+            .overlay(DSPill().strokeBorder(isOn ? DS.Color.accent : DS.Color.separator))
             .opacity(disabled ? 0.4 : 1)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
         .accessibilityAddTraits(isOn ? .isSelected : [])
+        .padTarget(id, scope: "batchRefresh", enabled: !disabled, activate: action)
     }
 
     private var footerSection: some View {
         let summaryText = Text(String(format: loc.t("batchRefresh.summary"), selectedFastCount, selectedFullCount))
-            .font(.manrope(13, .medium))
-            .foregroundStyle(LauncherPalette.secondaryText)
+            .font(DS.Font.callout)
+            .foregroundStyle(DS.Color.textSecondary)
             .lineLimit(1)
 
         return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
+            DSSheetButtonRow { summaryText } buttons: { footerButtons }
+            VStack(alignment: .leading, spacing: DS.Space.s) {
                 summaryText
-                Spacer(minLength: 10)
-                footerButtons
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                summaryText
-                HStack(spacing: 10) {
+                HStack(spacing: DS.Space.s) {
                     Spacer(minLength: 0)
                     footerButtons
                 }
@@ -458,30 +631,30 @@ struct BatchRefreshSheet: View {
     }
 
     private var footerButtons: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: DS.Space.s) {
             Button(loc.t("batchRefresh.cancel"), action: close)
-                .buttonStyle(LauncherSecondaryButtonStyle())
+                .buttonStyle(DSSecondaryButtonStyle())
                 .keyboardShortcut(.cancelAction)
+                .padTarget("batchRefresh.cancel", scope: "batchRefresh", activate: close)
 
+            if selectedFullCount > 0 && selectedFastCount > 0 {
             Button(String(format: loc.t("batchRefresh.onlyFast"), selectedFastCount)) {
                 confirm(onlyFast: true)
             }
-            .buttonStyle(LauncherSecondaryButtonStyle())
+            .buttonStyle(DSSecondaryButtonStyle())
             .disabled(selectedFastCount == 0)
-
-            Button {
-                confirm(onlyFast: false)
-            } label: {
-                Text(String(format: loc.t("batchRefresh.allSelected"), totalSelectedCount))
-                    .font(.manrope(13.5, .semibold))
-                    .lineLimit(1)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 9)
+            .padTarget("batchRefresh.onlyFast", scope: "batchRefresh", enabled: selectedFastCount > 0) {
+                confirm(onlyFast: true)
             }
-            .buttonStyle(LauncherActionButtonStyle())
+            }
+
+            DSSheetPrimaryButton(String(format: loc.t("batchRefresh.allSelected"), totalSelectedCount)) {
+                confirm(onlyFast: false)
+            }
             .disabled(totalSelectedCount == 0)
-            .opacity(totalSelectedCount == 0 ? 0.45 : 1)
-            .keyboardShortcut(.defaultAction)
+            .padTarget("batchRefresh.confirm", scope: "batchRefresh", enabled: totalSelectedCount > 0) {
+                confirm(onlyFast: false)
+            }
         }
     }
 
@@ -502,7 +675,7 @@ struct BatchRefreshSheet: View {
         guard !driveFolder.isEmpty else { return }
         let pending = rows
             .filter { $0.hasIOS && $0.assessment.needsMissingImgGuideIOS && externalDriveImages[$0.id] == nil }
-            .map { (id: $0.id, titleID: $0.game.titleID, expected: $0.assessment.expectedRomfsIdentity, wasDisabled: $0.disabledIOS) }
+            .map { (id: $0.id, titleID: $0.game.titleID, expected: $0.assessment.expectedRomfsIdentity, wasDisabled: $0.missingIOSPackage) }
         guard !pending.isEmpty else { return }
 
         driveScanGeneration &+= 1
@@ -552,14 +725,15 @@ struct BatchRefreshSheet: View {
     }
 
     private func confirm(onlyFast: Bool) {
-        let chosen = onlyFast ? plannedItems.filter(\.fastRefresh) : plannedItems
+        let chosen = onlyFast ? plannedItems.filter(\.isPureFast) : plannedItems
         guard !chosen.isEmpty else { return }
         let batch = UUID()
         let rawEntries = chosen.map { item in
             RefreshQueueBuilder.makeEntry(
                 game: item.game,
                 target: item.target,
-                fastRefresh: item.fastRefresh,
+                fastRefresh: item.usesSeed,
+                rebuildsShaders: item.rebuildsShaders,
                 externalImgPath: item.externalImgPath,
                 batch: batch,
                 stores: stores,
@@ -567,6 +741,10 @@ struct BatchRefreshSheet: View {
             )
         }
         let ordered = RefreshQueueBuilder.orderedEntries(rawEntries)
+        if !stores.build.running {
+            stores.build.clearUnstartedDraft()
+            stores.queue.prepareForRefreshBatch()
+        }
         stores.queue.enqueue(ordered)
         onConfirmed()
     }

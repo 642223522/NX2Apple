@@ -25,7 +25,7 @@ extension LauncherView {
                 return assessment.heroState != .upToDate
             }
             return toolsAge.older.contains(item.id)
-                && (item.isReady || item.hasIOSBuild(shellRoot: stores.build.shellCachePath) || !item.inputs["base", default: []].isEmpty || item.inputs[GameLibrary.folderInput] != nil)
+                && (item.nxnativeMacBuildForRefresh != nil || item.hasIOSBuild(shellRoot: stores.build.shellCachePath) || !item.inputs["base", default: []].isEmpty || item.inputs[GameLibrary.folderInput] != nil)
         }
     }
 
@@ -51,19 +51,20 @@ extension LauncherView {
                         HStack(spacing: 4) {
                             Image(systemName: "bolt.horizontal.fill")
                                 .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(DS.Color.statusWarning)   // refreshes are waiting: the symbol takes the status
                             Text("\(count)")
-                                .font(.manrope(12, .bold))
+                                .font(DS.Font.callout.weight(.bold))
                                 .monospacedDigit()
                         }
-                        .foregroundStyle(LauncherPalette.notice)
                     } else {
                         Image(systemName: "bolt.horizontal")
                             .font(.system(size: 13, weight: .semibold))
                     }
                 } else {
                     if count > 0 {
-                        Label(a11y, systemImage: "square.stack.3d.up")
-                            .foregroundStyle(LauncherPalette.notice)
+                        Label { Text(a11y) } icon: {
+                            Image(systemName: "square.stack.3d.up").foregroundStyle(DS.Color.statusWarning)
+                        }
                     } else {
                         Label(a11y, systemImage: "square.stack.3d.up")
                     }
@@ -72,27 +73,24 @@ extension LauncherView {
             .frame(height: LauncherControl.height - 18)
         }
         .buttonStyle(LauncherSecondaryButtonStyle())
-        .overlay {
-            if count > 0 {
-                RoundedRectangle(cornerRadius: 9).strokeBorder(LauncherPalette.notice.opacity(0.45))
-            }
-        }
         .help(loc.t("batchRefresh.title"))
         .accessibilityLabel(a11y)
-        .padTarget("hero.rebuildAll", scope: "main", radius: 9, activate: openBatchRefresh)
+        .padTarget("hero.rebuildAll", scope: "main", radius: 100, activate: openBatchRefresh)
     }
 
     /// Scheme A: high-contrast platform-aware single-game refresh CTA next to heroPrimary.
-    @ViewBuilder func heroSingleRefreshButton(_ game: LibraryGame, lightHero: Bool, compact: Bool) -> some View {
+    @ViewBuilder func heroSingleRefreshButton(_ game: LibraryGame, compact: Bool) -> some View {
         let assessment = toolsAge.assessments[game.id]
         let (hasMac, hasIOS) = resolvedRefreshTargets(for: game)
-        let isFast = assessment.map {
-            (hasMac && $0.canFastRefreshMac) || (hasIOS && ($0.canFastRefreshIOS || $0.needsMissingImgGuideIOS))
+        let hasAnyFast = assessment.map {
+            (hasMac && $0.canFastRefreshMac) || (hasIOS && $0.canFastRefreshIOS)
         } ?? false
+        let hasAnyShaderRebuild = assessment.map {
+            (hasMac && $0.needsShaderRebuildMac) || (hasIOS && $0.needsShaderRebuildIOS)
+        } ?? false
+        let isFast = hasAnyFast && !hasAnyShaderRebuild
         let title = singleRefreshButtonTitle(assessment: assessment, hasMac: hasMac, hasIOS: hasIOS, isFast: isFast)
         let symbol = isFast ? "bolt.fill" : "arrow.clockwise"
-        let accentColor = isFast ? LauncherPalette.ready : LauncherPalette.notice
-        let versionText = assessment?.versionLabel ?? GameUpdateCatalog.releaseBaseVersion(AppUpdateStore.appVersion)
         let isProbing = toolsAge.singleRefreshProbingGameID != nil
         let isProbingThis = toolsAge.singleRefreshProbingGameID == game.id
         let perform = {
@@ -107,32 +105,14 @@ extension LauncherView {
                 } else {
                     Image(systemName: symbol)
                         .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(accentColor)
                 }
                 Text(title)
-                    .font(.manrope(14.5, .bold))
-                    .foregroundStyle(LauncherPalette.textStrong)
+                    .font(.manrope(16, .semibold))
                     .lineLimit(1)
-                if !compact && !versionText.isEmpty {
-                    Text(versionText)
-                        .font(.manrope(11.5, .bold))
-                        .foregroundStyle(accentColor)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(accentColor.opacity(lightHero ? 0.14 : 0.18), in: Capsule())
-                        .lineLimit(1)
-                }
+
             }
-            .padding(.horizontal, compact ? 16 : 20)
-            .frame(height: 48)
-            .background {
-                Capsule().fill(lightHero ? Color.white.opacity(0.88) : Color.white.opacity(0.12))
-            }
-            .overlay(Capsule().strokeBorder(accentColor.opacity(lightHero ? 0.45 : 0.55), lineWidth: 1.2))
-            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .launcherHover(enabled: artworkEditor == nil && !isProbing)
+        .buttonStyle(LauncherSecondaryButtonStyle(height: LauncherHeroAction.height))
         .disabled(m.running || isProbing)
         .help(loc.t("library.olderToolsHelp"))
         .accessibilityLabel(title)
@@ -140,12 +120,7 @@ extension LauncherView {
     }
 
     func resolvedRefreshTargets(for game: LibraryGame) -> (hasMac: Bool, hasIOS: Bool) {
-        let hasMac = game.isReady
-        let hasIOS = game.hasIOSBuild(shellRoot: stores.build.shellCachePath)
-        if hasMac || hasIOS {
-            return (hasMac, hasIOS)
-        }
-        return game.lastTarget == BuildTarget.mac ? (true, false) : (false, true)
+        RefreshQueueBuilder.refreshPlatforms(for: game, shellRoot: stores.build.shellCachePath)
     }
 
     private func singleRefreshButtonTitle(
@@ -169,8 +144,13 @@ extension LauncherView {
     func heroRefreshNote(for game: LibraryGame) -> String? {
         if let assessment = toolsAge.assessments[game.id] {
             guard assessment.heroState != .upToDate else { return nil }
+            let (hasMac, hasIOS) = resolvedRefreshTargets(for: game)
+            let needsRebuild = (hasMac && assessment.needsShaderRebuildMac) || (hasIOS && assessment.needsShaderRebuildIOS)
             if !assessment.hasUsableSeed && assessment.missingOriginalPackage {
                 return loc.t("library.refresh.noteNeedRomOnce")
+            }
+            if needsRebuild {
+                return loc.t("library.refresh.noteShaderRebuild")
             }
             switch assessment.heroState {
             case .specificFast(let version):
@@ -193,7 +173,7 @@ extension LauncherView {
 
     func triggerSingleRefresh(_ game: LibraryGame) {
         guard !stores.build.running else {
-            page = .builds
+            page = .builds; buildEditorOpen = true
             return
         }
         guard toolsAge.singleRefreshProbingGameID == nil else { return }
@@ -240,60 +220,23 @@ extension LauncherView {
     }
 
     func enqueueSingleGameRefresh(_ game: LibraryGame, assessment: GameRefreshAssessment?, externalIOSImgPath: String?) {
-        let batch = UUID()
-        var entries: [QueueEntry] = []
-        let hasMac = game.isReady
-        let hasIOS = game.hasIOSBuild(shellRoot: stores.build.shellCachePath)
-
-        if hasMac {
-            let fastMac = assessment?.canFastRefreshMac ?? false
-            if fastMac || assessment?.missingOriginalPackage != true {
-                entries.append(RefreshQueueBuilder.makeEntry(
-                    game: game,
-                    target: BuildTarget.mac,
-                    fastRefresh: fastMac,
-                    externalImgPath: nil,
-                    batch: batch,
-                    stores: stores,
-                    libraryFolder: library.folder
-                ))
-            }
-        }
-
-        if hasIOS {
-            let fastIOS = (assessment?.canFastRefreshIOS ?? false) || externalIOSImgPath != nil
-            if fastIOS || assessment?.missingOriginalPackage != true {
-                entries.append(RefreshQueueBuilder.makeEntry(
-                    game: game,
-                    target: BuildTarget.ios,
-                    fastRefresh: fastIOS,
-                    externalImgPath: externalIOSImgPath,
-                    batch: batch,
-                    stores: stores,
-                    libraryFolder: library.folder
-                ))
-            }
-        }
-
-        if !hasMac && !hasIOS {
-            if !game.inputs["base", default: []].isEmpty || game.inputs[GameLibrary.folderInput] != nil {
-                entries.append(QueueEntry(
-                    game: game,
-                    engineID: stores.engineSync.selection.engineID,
-                    target: m.target,
-                    batch: batch,
-                    packageAfter: m.target != BuildTarget.mac && !m.exportsOneGame
-                ))
-            }
-        }
-
-        let ordered = RefreshQueueBuilder.orderedEntries(entries)
+        let ordered = RefreshQueueBuilder.singleGameEntries(
+            for: game,
+            assessment: assessment,
+            externalIOSImgPath: externalIOSImgPath,
+            stores: stores,
+            libraryFolder: library.folder
+        )
         guard !ordered.isEmpty else {
             configureBuild(game)
             return
         }
+        if !m.running {
+            m.clearUnstartedDraft()
+            stores.queue.prepareForRefreshBatch()
+        }
         stores.queue.enqueue(ordered)
-        page = .builds
+        page = .builds; buildEditorOpen = false; editingBuildResult = false; buildStep = 0
         if !m.running && m.canStartBuildOrQueue {
             m.startBuildOrQueue()
         }

@@ -22,18 +22,25 @@ import XCTest
         attachment.lifetime = .keepAlways
         add(attachment)
     }
+    private var visibleKeyboardCount: Int {
+        let viewport = app.windows.firstMatch.frame
+        return (0..<app.keyboards.count).filter {
+            app.keyboards.element(boundBy: $0).frame.intersects(viewport)
+        }.count
+    }
     func testThumbnailContextMenuDoesNotShowKeyboard() {
         extraArguments = ["--samples"]
         launch("library")
         let tile = app.buttons["tile.orbit"]
         XCTAssertTrue(tile.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.keyboards.count, 0)
+        XCTAssertEqual(visibleKeyboardCount, 0)
         tile.press(forDuration: 1)
         let settings = app.buttons["Game settings"]
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.keyboards.count, 0)
+        XCTAssertEqual(visibleKeyboardCount, 0)
         let play = app.buttons["Play"]
         XCTAssertTrue(play.exists)
+        XCTAssertTrue(app.buttons["Add to Home Screen…"].exists)
         XCTAssertLessThan(play.frame.minY, settings.frame.minY)
         capture("thumbnail-context-menu")
         play.tap()
@@ -54,7 +61,7 @@ import XCTest
         let changed = NSPredicate(format: "label == %@", "Animal Crossing™: New Horizons")
         expectation(for: changed, evaluatedWith: app.staticTexts["hero.title"])
         waitForExpectations(timeout: 5)
-        XCTAssertEqual(app.keyboards.count, 0)
+        XCTAssertEqual(visibleKeyboardCount, 0)
     }
 
     func testRecentGamesSelectWithoutLaunching() {
@@ -466,8 +473,34 @@ import XCTest
         XCTAssertEqual(reopened.value as? String, "0")
     }
 
-    // Run on a standard iPhone: editing follows gameplay's landscape-only policy.
-    func testPhoneEditorOpensLandscapeAndRestoresPortraitBrowsing() {
+    func testShowFPSSwitchTogglesAndPersistsInSettings() {
+        XCUIDevice.shared.orientation = .portrait
+        launch("shell-settings")
+        app.swipeUp()
+        let showFPS = app.switches["setting.shell.showFPS"].firstMatch
+        reveal(showFPS)
+        XCTAssertTrue(showFPS.waitForExistence(timeout: 5))
+        if (showFPS.value as? String) == "1" {
+            showFPS.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+            XCTAssertEqual(showFPS.value as? String, "0")
+        }
+        XCTAssertEqual(showFPS.value as? String, "0")
+        showFPS.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertEqual(showFPS.value as? String, "1")
+
+        app.terminate()
+        launch("shell-settings")
+        app.swipeUp()
+        let reopened = app.switches["setting.shell.showFPS"].firstMatch
+        reveal(reopened)
+        XCTAssertTrue(reopened.waitForExistence(timeout: 5))
+        XCTAssertEqual(reopened.value as? String, "1")
+        reopened.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertEqual(reopened.value as? String, "0")
+    }
+
+    // Run on a standard iPhone: editing follows the live orientation, switches landscape/portrait in options, and restores browsing.
+    func testPhoneEditorOpensPortraitRotatesAndSwitchesPose() {
         XCUIDevice.shared.orientation = .portrait
         launch("shell-settings")
         let arrange = app.buttons["shellSettings.arrange"]
@@ -475,26 +508,66 @@ import XCTest
         arrange.tap()
         let options = app.buttons["touchLayout.options"]
         XCTAssertTrue(options.waitForExistence(timeout: 5))
-        let landscape = NSPredicate { _, _ in
-            let frame = self.app.otherElements["touchLayout.editor"].firstMatch.frame
+        let editor = app.otherElements["touchLayout.editor"].firstMatch
+        let isPortrait = NSPredicate { _, _ in
+            let frame = editor.frame
+            return frame.height > frame.width
+        }
+        let isLandscape = NSPredicate { _, _ in
+            let frame = editor.frame
             return frame.width > frame.height
         }
-        expectation(for: landscape, evaluatedWith: nil)
+        expectation(for: isPortrait, evaluatedWith: nil)
         waitForExpectations(timeout: 5)
+
+        let stick = app.buttons["Left stick"].firstMatch
+        XCTAssertTrue(stick.exists)
+        XCTAssertGreaterThan(stick.frame.midY, app.windows.firstMatch.frame.midY)
+
+        options.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).tap()
+        let pose = app.segmentedControls["setting.lay.pose"]
+        XCTAssertTrue(pose.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["touchLayout.orientation"].label, "Portrait")
+        XCTAssertTrue(pose.buttons["Portrait"].isSelected)
+
+        pose.buttons["Landscape"].tap()
+        expectation(for: NSPredicate { _, _ in
+            self.app.staticTexts["touchLayout.orientation"].label == "Landscape"
+        }, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        XCTAssertTrue(pose.buttons["Landscape"].isSelected)
+
+        pose.buttons["Portrait"].tap()
+        expectation(for: NSPredicate { _, _ in
+            self.app.staticTexts["touchLayout.orientation"].label == "Portrait"
+        }, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+
+        let done = app.buttons["touchLayout.done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        done.tap()
+        XCTAssertTrue(app.buttons["shellSettings.close"].waitForExistence(timeout: 5))
+        XCTAssertFalse(options.exists)
+
+        // Reopen and verify physical rotation rotates both sideways and upright freely.
+        reveal(arrange)
+        arrange.tap()
+        XCTAssertTrue(options.waitForExistence(timeout: 5))
         XCUIDevice.shared.orientation = .landscapeLeft
+        expectation(for: isLandscape, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
         XCUIDevice.shared.orientation = .portrait
-        XCTAssertGreaterThan(app.otherElements["touchLayout.editor"].firstMatch.frame.width,
-                             app.otherElements["touchLayout.editor"].firstMatch.frame.height)
+        expectation(for: isPortrait, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+
         options.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).tap()
         let exit = app.buttons["touchLayout.back"]
         XCTAssertTrue(exit.waitForExistence(timeout: 5))
         exit.tap()
         XCTAssertTrue(app.buttons["shellSettings.close"].waitForExistence(timeout: 5))
         XCTAssertFalse(options.exists)
-        XCUIDevice.shared.orientation = .landscapeLeft
-        XCUIDevice.shared.orientation = .portrait
-        let portrait = NSPredicate { _, _ in self.app.frame.height > self.app.frame.width }
-        expectation(for: portrait, evaluatedWith: nil)
+        let appPortrait = NSPredicate { _, _ in self.app.frame.height > self.app.frame.width }
+        expectation(for: appPortrait, evaluatedWith: nil)
         waitForExpectations(timeout: 5)
     }
 
@@ -742,8 +815,8 @@ import XCTest
             XCTAssertTrue(action.label.hasPrefix(label))
             XCTAssertTrue(action.isHittable)
             XCTAssertEqual(action.frame.midY, baseline.midY, accuracy: 4)
-            XCTAssertGreaterThan(action.frame.width, app.frame.width * 0.6)
-            XCTAssertFalse(app.buttons["settings.open"].exists)
+            XCTAssertGreaterThan(action.frame.width, app.frame.width * 0.55)
+            XCTAssertTrue(app.buttons["settings.open"].isHittable)
         }
     }
 
@@ -765,7 +838,7 @@ import XCTest
         XCTAssertTrue(app.alerts.staticTexts["Play requested. The demo does not launch games."].exists)
         app.alerts.buttons["OK"].tap()
         launch("needs-update")
-        XCTAssertFalse(app.buttons["settings.open"].exists)
+        XCTAssertTrue(app.buttons["settings.open"].isHittable)
         XCTAssertTrue(app.buttons["state.action"].isHittable)
         app.buttons["state.action"].tap()
         XCTAssertTrue(app.buttons["help.done"].waitForExistence(timeout: 5))
@@ -779,8 +852,9 @@ import XCTest
             let tile = app.buttons["tile." + id]
             tile.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
             expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: tile)
-            expectation(for: NSPredicate(format: "exists == %@", NSNumber(value: playable)), evaluatedWith: app.buttons["settings.open"])
+            expectation(for: NSPredicate(format: "exists == true"), evaluatedWith: app.buttons["settings.open"])
             waitForExpectations(timeout: 5)
+            XCTAssertTrue(app.buttons["settings.open"].isHittable)
             XCTAssertEqual(app.buttons.matching(identifier: "state.action").count, 1)
             XCTAssertTrue(app.buttons["state.action"].label.hasPrefix(label))
             XCTAssertTrue(app.buttons["state.action"].isHittable)
@@ -1308,5 +1382,291 @@ import XCTest
         XCUIDevice.shared.orientation = .landscapeLeft
         XCTAssertEqual(app.staticTexts["hero.title"].label, "Animal Crossing™: New Horizons")
         capture("selected-after-rotation")
+    }
+
+    func testAddToHomeScreenGuideOpensFromSettingsAndCopiesURL() {
+        extraArguments = ["--samples"]
+        XCUIDevice.shared.orientation = .portrait
+        launch("settings")
+        let addBtn = app.buttons["set.homeScreen"].firstMatch
+        reveal(addBtn)
+        XCTAssertTrue(addBtn.isHittable)
+        addBtn.tap()
+
+        XCTAssertTrue(app.staticTexts["homeScreen.title"].waitForExistence(timeout: 5))
+        for step in 1...6 {
+            XCTAssertTrue(app.staticTexts["homeScreen.step.\(step)"].exists || app.otherElements["homeScreen.step.\(step)"].exists,
+                          "Missing step \(step) in Add to Home Screen guide")
+        }
+        let pipToggle = app.switches["homeScreen.pipToggle"].firstMatch
+        XCTAssertTrue(pipToggle.exists)
+        XCTAssertEqual(pipToggle.value as? String, "1")
+        capture("add-to-home-screen")
+
+        let saveBtn = app.buttons["homeScreen.save"].firstMatch
+        let copyBtn = app.buttons["homeScreen.copy"].firstMatch
+        XCTAssertTrue(saveBtn.exists)
+        XCTAssertTrue(copyBtn.exists)
+        reveal(copyBtn)
+        copyBtn.tap()
+
+        let backBtn = app.buttons["homeScreen.close"].firstMatch
+        XCTAssertTrue(backBtn.waitForExistence(timeout: 5))
+        backBtn.tap()
+        XCTAssertTrue(app.buttons["library.back"].waitForExistence(timeout: 5))
+    }
+
+    func testCoverFlowColdLaunchSwipeToLastCardRemainsResponsive() {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        app.launchEnvironment["AG_PRINT_CYCLES"] = "2"
+        defer { app.launchEnvironment.removeValue(forKey: "AG_PRINT_CYCLES") }
+        extraArguments = ["--games", "12"]
+        launch("library")
+        let flow = app.scrollViews["library.coverflow"]
+        XCTAssertTrue(flow.waitForExistence(timeout: 5))
+        let initialX = app.buttons["tile.orbit"].frame.midX
+        let last = app.buttons["tile.paper-11"]
+        for _ in 0..<24 {
+            if last.exists && last.isSelected { break }
+            flow.swipeLeft()
+        }
+        expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: last)
+        waitForExpectations(timeout: 5)
+        let centredLast = NSPredicate { _, _ in abs(last.frame.midX - initialX) <= 4 }
+        expectation(for: centredLast, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        XCTAssertEqual(app.staticTexts["hero.title"].label, "Super Smash Bros.™ Ultimate")
+        XCTAssertEqual(last.frame.midX, initialX, accuracy: 4)
+        XCTAssertFalse(app.alerts["Demo action"].exists)
+        // Step back one card and tap the last side card to verify hit targets and responsiveness stay intact.
+        flow.swipeRight()
+        let previous = app.buttons["tile.tide-10"]
+        expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: previous)
+        waitForExpectations(timeout: 5)
+        let centredPrevious = NSPredicate { _, _ in abs(previous.frame.midX - initialX) <= 4 }
+        expectation(for: centredPrevious, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        XCTAssertEqual(previous.frame.midX, initialX, accuracy: 4)
+        last.tap()
+        expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: last)
+        waitForExpectations(timeout: 5)
+        expectation(for: centredLast, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        XCTAssertEqual(last.frame.midX, initialX, accuracy: 4)
+        XCTAssertTrue(app.buttons["controllers.open"].isHittable)
+
+        // Also cover the unfolded foldable harness on iPad canvases.
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            extraArguments = ["--fold-test", "--unfolded", "--games", "7"]
+            launch("library")
+            XCTAssertTrue(flow.waitForExistence(timeout: 5))
+            let initialFoldX = app.buttons["tile.orbit"].frame.midX
+            let lastFold = app.buttons["tile.amber"]
+            for _ in 0..<14 {
+                if lastFold.exists && lastFold.isSelected { break }
+                flow.swipeLeft()
+            }
+            expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: lastFold)
+            waitForExpectations(timeout: 5)
+            let centredFoldLast = NSPredicate { _, _ in abs(lastFold.frame.midX - initialFoldX) <= 4 }
+            expectation(for: centredFoldLast, evaluatedWith: nil)
+            waitForExpectations(timeout: 5)
+            XCTAssertEqual(app.staticTexts["hero.title"].label, "Pokémon™ Sword")
+            XCTAssertEqual(lastFold.frame.midX, initialFoldX, accuracy: 4)
+            XCTAssertFalse(app.alerts["Demo action"].exists)
+        }
+    }
+
+    func testCoverFlowControllerAndKeyboardReachLastCardWithoutHang() {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        app.launchEnvironment["AG_PRINT_CYCLES"] = "2"
+        defer { app.launchEnvironment.removeValue(forKey: "AG_PRINT_CYCLES") }
+
+        extraArguments = ["--input-test", "--games", "9"]
+        launch("library")
+        let flow = app.scrollViews["library.coverflow"]
+        XCTAssertTrue(flow.waitForExistence(timeout: 5))
+        let initialPadX = app.buttons["tile.orbit"].frame.midX
+        let lastPad = app.buttons["tile.party"]
+        let right = app.buttons["qa.input.right"]
+        for _ in 0..<12 {
+            if lastPad.exists && lastPad.isSelected { break }
+            right.tap()
+        }
+        expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: lastPad)
+        waitForExpectations(timeout: 5)
+        let centredPadLast = NSPredicate { _, _ in abs(lastPad.frame.midX - initialPadX) <= 4 }
+        expectation(for: centredPadLast, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        XCTAssertEqual(app.staticTexts["hero.title"].label, "Super Mario Party™")
+        XCTAssertEqual(lastPad.frame.midX, initialPadX, accuracy: 4)
+        right.tap()
+        XCTAssertTrue(lastPad.isSelected)
+        app.buttons["qa.input.left"].tap()
+        let prevPad = app.buttons["tile.kingdom"]
+        expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: prevPad)
+        waitForExpectations(timeout: 5)
+        let centredPadPrev = NSPredicate { _, _ in abs(prevPad.frame.midX - initialPadX) <= 4 }
+        expectation(for: centredPadPrev, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        XCTAssertEqual(prevPad.frame.midX, initialPadX, accuracy: 4)
+
+        extraArguments = ["--games", "7"]
+        launch("library")
+        XCTAssertTrue(flow.waitForExistence(timeout: 5))
+        let initialKeyX = app.buttons["tile.orbit"].frame.midX
+        let lastKey = app.buttons["tile.amber"]
+        for _ in 0..<10 {
+            if lastKey.exists && lastKey.isSelected { break }
+            app.typeKey(.rightArrow, modifierFlags: [])
+        }
+        expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: lastKey)
+        waitForExpectations(timeout: 5)
+        let centredKeyLast = NSPredicate { _, _ in abs(lastKey.frame.midX - initialKeyX) <= 4 }
+        expectation(for: centredKeyLast, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        XCTAssertEqual(app.staticTexts["hero.title"].label, "Pokémon™ Sword")
+        XCTAssertEqual(lastKey.frame.midX, initialKeyX, accuracy: 4)
+        app.typeKey(.rightArrow, modifierFlags: [])
+        XCTAssertTrue(lastKey.isSelected)
+        app.typeKey(.leftArrow, modifierFlags: [])
+        let prevKey = app.buttons["tile.drift"]
+        expectation(for: NSPredicate(format: "isSelected == true"), evaluatedWith: prevKey)
+        waitForExpectations(timeout: 5)
+        let centredKeyPrev = NSPredicate { _, _ in abs(prevKey.frame.midX - initialKeyX) <= 4 }
+        expectation(for: centredKeyPrev, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        XCTAssertEqual(prevKey.frame.midX, initialKeyX, accuracy: 4)
+    }
+
+    func testGameSettingsDownArrowScrollsPastInitialViewportToDeleteInPortraitAndLandscape() {
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            XCUIDevice.shared.orientation = orientation
+            extraArguments = ["--samples"]
+            launch("settings")
+            let topControl = app.segmentedControls["setting.DM_OPERATION_MODE"]
+            XCTAssertTrue(topControl.waitForExistence(timeout: 5) && topControl.isHittable)
+            let initialTopY = topControl.frame.midY
+            let deleteButton = app.buttons["set.delete"]
+            XCTAssertFalse(deleteButton.isHittable, "Delete button should start below the initial viewport (\(orientation))")
+
+            // Pressing down through the first few setting rows must scroll the Form itself (ForEach row IDs).
+            for _ in 0..<6 {
+                app.typeKey(.downArrow, modifierFlags: [])
+            }
+            if topControl.exists {
+                XCTAssertLessThan(topControl.frame.midY, initialTopY - 20,
+                                  "Down arrow across ForEach setting rows must scroll the Form upward (\(orientation))")
+            }
+
+            // Continue pressing down until the bottom Delete button scrolls into the viewport and becomes hittable.
+            for _ in 0..<20 {
+                if deleteButton.exists && deleteButton.isHittable { break }
+                app.typeKey(.downArrow, modifierFlags: [])
+            }
+            XCTAssertTrue(deleteButton.waitForExistence(timeout: 3) && deleteButton.isHittable,
+                          "Down arrow must scroll game settings past lazy Form rows to Delete game (\(orientation))")
+
+            // Pressing up must scroll all the way back to the first setting row.
+            for _ in 0..<24 {
+                if topControl.exists && topControl.isHittable { break }
+                app.typeKey(.upArrow, modifierFlags: [])
+            }
+            XCTAssertTrue(topControl.waitForExistence(timeout: 3) && topControl.isHittable,
+                          "Up arrow must scroll game settings back to the top row (\(orientation))")
+        }
+    }
+
+    func testEmptyLibraryGuideSecondaryEdgeSwipeAndTouchReset() {
+        XCUIDevice.shared.orientation = .portrait
+        launch("empty")
+        XCTAssertTrue(app.staticTexts["empty.guide"].waitForExistence(timeout: 5))
+        let openSettings = app.buttons["empty.openSettings"]
+        XCTAssertTrue(openSettings.waitForExistence(timeout: 5))
+        XCTAssertTrue(openSettings.isHittable)
+        openSettings.tap()
+        XCTAssertTrue(app.buttons["shellSettings.close"].waitForExistence(timeout: 5))
+
+        // Verify touch layout editor options popover exposes Reset all controls.
+        let arrange = app.buttons["shellSettings.arrange"]
+        reveal(arrange)
+        arrange.tap()
+        let options = app.buttons["touchLayout.options"]
+        XCTAssertTrue(options.waitForExistence(timeout: 5))
+        options.tap()
+        let optionsScroll = app.scrollViews["touchLayout.options.scroll"].firstMatch
+        XCTAssertTrue(optionsScroll.waitForExistence(timeout: 5))
+        let resetAll = app.buttons["touchLayout.resetAll"]
+        for _ in 0..<4 where !resetAll.exists {
+            optionsScroll.swipeUp()
+        }
+        XCTAssertTrue(resetAll.exists)
+        app.buttons["touchLayout.back"].tap()
+
+        // Verify secondary game settings route supports iOS left-edge swipe back.
+        XCUIDevice.shared.orientation = .portrait
+        extraArguments = ["--samples"]
+        launch("settings")
+        let addBtn = app.buttons["set.homeScreen"].firstMatch
+        reveal(addBtn)
+        addBtn.tap()
+        let homeTitle = app.staticTexts["homeScreen.title"]
+        XCTAssertTrue(homeTitle.waitForExistence(timeout: 5))
+        let leftEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.45))
+        let rightTarget = app.coordinate(withNormalizedOffset: CGVector(dx: 0.80, dy: 0.45))
+        leftEdge.press(forDuration: 0.05, thenDragTo: rightTarget, withVelocity: .default, thenHoldForDuration: 0)
+        XCTAssertTrue(app.buttons["library.back"].waitForExistence(timeout: 5))
+        XCTAssertFalse(homeTitle.exists)
+    }
+
+    func testPerGameEnvOverrideShowsAndClearsOnManualChangeAndReset() {
+        extraArguments = ["--host", "--mock-env-override", "--select", "0100000000010000", "-AppleLanguages", "(en)"]
+        launch("settings")
+        let sheet = settingsScroll
+        let modeOverride = sheet.staticTexts["setting.DM_OPMODE.envOverride"]
+        let fpsOverride = sheet.staticTexts["setting.DM_SHOW_FPS.envOverride"]
+        let scaleOverride = sheet.staticTexts["setting.DM_RENDER_SCALE.envOverride"]
+        XCTAssertTrue(modeOverride.waitForExistence(timeout: 5))
+        XCTAssertEqual(modeOverride.label, "Set in this game’s env.txt")
+        XCTAssertTrue(fpsOverride.exists)
+        XCTAssertFalse(sheet.staticTexts["setting.DM_UPSCALER.envOverride"].exists)
+        XCTAssertTrue(scaleOverride.exists)
+        capture("env-override-en")
+
+        // Changing DM_OPMODE in the UI clears only its env.txt override mark (A5).
+        let mode = sheet.segmentedControls["setting.DM_OPMODE"]
+        XCTAssertTrue(mode.waitForExistence(timeout: 5))
+        mode.buttons["Docked"].tap()
+        XCTAssertTrue(modeOverride.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(fpsOverride.exists)
+        XCTAssertTrue(scaleOverride.exists)
+
+        // Reset to tested defaults clears all remaining env.txt override marks (A6).
+        let reset = app.buttons["set.reset"]
+        for _ in 0..<8 where !reset.isHittable {
+            sheet.swipeUp()
+        }
+        XCTAssertTrue(reset.isEnabled)
+        reset.tap()
+        expectation(for: NSPredicate(format: "isEnabled == false"), evaluatedWith: reset)
+        waitForExpectations(timeout: 5)
+        for _ in 0..<8 where !mode.isHittable {
+            sheet.swipeDown()
+        }
+        XCTAssertFalse(modeOverride.exists)
+        XCTAssertFalse(fpsOverride.exists)
+        XCTAssertFalse(scaleOverride.exists)
+    }
+
+    func testPerGameEnvOverrideLocalizedChineseScreenshot() {
+        extraArguments = ["--host", "--mock-env-override", "--select", "0100000000010000", "-AppleLanguages", "(zh-Hans)"]
+        launch("settings")
+        let sheet = settingsScroll
+        let modeOverride = sheet.staticTexts["setting.DM_OPMODE.envOverride"]
+        XCTAssertTrue(modeOverride.waitForExistence(timeout: 5))
+        XCTAssertEqual(modeOverride.label, "在这个游戏的 env.txt 中设置")
+        XCTAssertTrue(sheet.staticTexts["setting.DM_SHOW_FPS.envOverride"].exists)
+        XCTAssertTrue(sheet.staticTexts["setting.DM_RENDER_SCALE.envOverride"].exists)
+        capture("env-override-zh")
     }
 }

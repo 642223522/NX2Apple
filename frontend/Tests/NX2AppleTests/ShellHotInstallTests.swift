@@ -98,7 +98,7 @@ import XCTest
         return xcrun
     }
 
-    private func makeRepo() throws -> String {
+    private func makeRepo(chain: String? = nil) throws -> String {
         let repo = path("repo")
         try write(repo + "/frontend-ios/Shell/build_shell.sh", """
         #!/bin/bash
@@ -114,6 +114,10 @@ import XCTest
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: repo + "/frontend-ios/Shell/build_shell.sh")
         try write(repo + "/frontend-ios/Package.swift", "// swift-tools-version: 5.9\n")
         try fm.createDirectory(atPath: repo + "/frontend-ios/Shell/App", withIntermediateDirectories: true)
+        if let chain {
+            try write(repo + "/dm/tools/nx_extract/Program.cs", "// marker\n")
+            try write(repo + "/dm/gfx/nvn/dmsh_chain.h", "#define DMSH_CHAIN \"\(chain)\"\n")
+        }
         return repo
     }
 
@@ -171,14 +175,78 @@ import XCTest
         return fw
     }
 
-    private func writeDeviceBeacon(bundleID: String = ShellLibrary.defaultBundleID, teamID: String, expiresIn: Int64?, nowEpoch: Int64) throws {
+    private func writeDeviceBeacon(bundleID: String = ShellLibrary.defaultBundleID, teamID: String,
+                                   glueVersion: Int = ShellHotInstall.glueVersion,
+                                   chain: String = "b-3f9a2c",
+                                   expiresIn: Int64?, nowEpoch: Int64,
+                                   allowsHotPush: Bool? = true,
+                                   certSHA1: String? = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") throws {
         let beacon = ShellHotInstall.HostBeacon(
-            schema: 1, glueVersion: 1, bundleID: bundleID, teamID: teamID,
-            chain: "b-3f9a2c", version: "1.4.0", expiresAtEpoch: expiresIn.map { nowEpoch + $0 }
+            schema: 1, glueVersion: glueVersion, bundleID: bundleID, teamID: teamID,
+            chain: chain, version: "1.4.0", expiresAtEpoch: expiresIn.map { nowEpoch + $0 },
+            allowsHotPush: allowsHotPush, certSHA1: certSHA1
         )
         let dest = container + "/\(bundleID)/" + ShellHotInstall.beaconRemotePath
         try fm.createDirectory(atPath: (dest as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         try JSONEncoder().encode(beacon).write(to: URL(fileURLWithPath: dest), options: .atomic)
+    }
+
+    func testLegacyGlueVersionAndMismatchedChainBeaconsFallBackToFullAppUpgradeThenResumeHotPush() throws {
+        XCTAssertEqual(ShellHotInstall.glueVersion, 3)
+        for staleGlue in [1, 2] {
+            let legacyBeacon = ShellHotInstall.HostBeacon(
+                schema: 1, glueVersion: staleGlue, bundleID: ShellLibrary.defaultBundleID,
+                teamID: team, chain: "b-3f9a2c", version: "1.5.0", expiresAtEpoch: 1_800_500_000,
+                allowsHotPush: true, certSHA1: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            )
+            let legacyData = try JSONEncoder().encode(legacyBeacon)
+            XCTAssertEqual(
+                ShellHotInstall.evaluateBeacon(legacyData, expectedBundleID: ShellLibrary.defaultBundleID, team: team, nowEpoch: 1_800_000_000),
+                .incompatible("glue \(staleGlue)")
+            )
+        }
+
+        let xcrun = try makeXcrun()
+        let repo = try makeRepo(chain: "108c5f92c3c4")
+        let root = path("shell-root")
+        let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let nowEpoch = Int64(fixedNow.timeIntervalSince1970)
+
+        let fw1 = try makeSignableFramework(id: firstID, name: "First Game")
+        let fw2 = try makeSignableFramework(id: secondID, name: "Second Game")
+        let arch1 = path("archives", firstID)
+        try write(arch1 + "/romfs.img", "DMROMFS1-one")
+
+        var inst = ShellInstaller(xcrun: xcrun, repo: repo, python: "/usr/bin/python3", root: root, device: device, team: team)
+        inst.resources = nil
+        inst.defaults = testDefaults
+        inst.now = { fixedNow }
+        inst.hotSigningIdentity = { _, _, _ in "-" }
+
+        XCTAssertTrue(inst.install(framework: fw1, titleID: firstID, name: "First Game", archive: arch1).ok)
+
+        // Old DmShell.app on device wrote glueVersion == 2 -> must fall back to full xcodebuild + app install.
+        try writeDeviceBeacon(teamID: team, glueVersion: 2, chain: "b-108c5f92c3c4", expiresIn: 5 * 86400, nowEpoch: nowEpoch)
+        try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+        let upgradeOut = inst.installBuilt(framework: fw2, titleID: secondID, name: "Second Game")
+        XCTAssertTrue(upgradeOut.ok, upgradeOut.message)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 1, "legacy glueVersion 2 shell must trigger full app rebuild")
+        XCTAssertEqual(calls.filter { $0.hasPrefix("devicectl device install app") }.count, 1)
+
+        // Matching glueVersion == 3 but stale shader chain -> must also trigger full app rebuild.
+        try writeDeviceBeacon(teamID: team, glueVersion: 3, chain: "b-df1800562702", expiresIn: 5 * 86400, nowEpoch: nowEpoch)
+        try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+        let chainUpgradeOut = inst.installBuilt(framework: fw2, titleID: secondID, name: "Second Game")
+        XCTAssertTrue(chainUpgradeOut.ok, chainUpgradeOut.message)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 1, "mismatched shader chain shell must trigger full app rebuild")
+
+        // Upgraded DmShell.app writes glueVersion == 3 and matching chain -> subsequent installs resume ~2s hot push.
+        try writeDeviceBeacon(teamID: team, glueVersion: 3, chain: "b-108c5f92c3c4", expiresIn: 5 * 86400, nowEpoch: nowEpoch)
+        try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+        let hotOut = inst.installBuilt(framework: fw2, titleID: secondID, name: "Second Game")
+        XCTAssertTrue(hotOut.ok, hotOut.message)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 0)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("devicectl device install app") }.count, 0)
     }
 
     func testHotInstallSignsFrameworkSkipsXcodebuildAndWritesReadyMarkerLast() throws {
@@ -190,7 +258,7 @@ import XCTest
 
         let fw1 = try makeSignableFramework(id: firstID, name: "First Game")
         let arch1 = path("archives", firstID)
-        try write(arch1 + "/romfs.img", "romfs-one")
+        try write(arch1 + "/romfs.img", "DMROMFS1-one")
 
         var inst = ShellInstaller(xcrun: xcrun, repo: repo, python: "/usr/bin/python3", root: root, device: device, team: team)
         inst.resources = nil
@@ -198,7 +266,7 @@ import XCTest
         inst.now = { fixedNow }
         inst.allowHotInstall = true
         // Real ad-hoc signing (`-`) exercises actual `/usr/bin/codesign` sealing `_CodeSignature/CodeResources` on macOS.
-        inst.signingIdentity = { _, _ in "-" }
+        inst.hotSigningIdentity = { _, _, _ in "-" }
 
         // 1. First install has no shell.json yet -> runs full xcodebuild + devicectl device install app.
         let firstOut = inst.install(framework: fw1, titleID: firstID, name: "First Game", archive: arch1)
@@ -213,7 +281,7 @@ import XCTest
         // 2. Second game installs via ~2s hot framework push: 0 xcodebuild, 0 devicectl install app!
         let fw2 = try makeSignableFramework(id: secondID, name: "Second Hot Game")
         let arch2 = path("archives", secondID)
-        try write(arch2 + "/romfs.img", "romfs-two-bytes")
+        try write(arch2 + "/romfs.img", "DMROMFS1-two-bytes")
 
         let secondOut = inst.install(framework: fw2, titleID: secondID, name: "Second Hot Game", archive: arch2)
         XCTAssertTrue(secondOut.ok, secondOut.message)
@@ -255,7 +323,7 @@ import XCTest
         XCTAssertEqual(Set(lib.games.map(\.titleID)), [firstID, secondID])
         XCTAssertTrue(ShellLibrary.installedReceipt(root: root).contains(secondID))
         XCTAssertEqual(try String(contentsOfFile: container + "/\(ShellLibrary.defaultBundleID)/Documents/games/\(secondID)/romfs.img", encoding: .utf8),
-                       "romfs-two-bytes")
+                       "DMROMFS1-two-bytes")
     }
 
     func testInstallBuiltAndInstallBatchBothUseHotPushAndFiveBoundariesFallBackToXcodebuild() throws {
@@ -269,14 +337,14 @@ import XCTest
         let fw2 = try makeSignableFramework(id: secondID, name: "Game Two")
         let fw3 = try makeSignableFramework(id: thirdID, name: "Game Three")
         let arch1 = path("archives", firstID)
-        try write(arch1 + "/romfs.img", "one")
+        try write(arch1 + "/romfs.img", "DMROMFS1-one")
 
         var inst = ShellInstaller(xcrun: xcrun, repo: repo, python: "/usr/bin/python3", root: root, device: device, team: team)
         inst.resources = nil
         inst.defaults = testDefaults
         inst.now = { fixedNow }
         inst.allowHotInstall = true
-        inst.signingIdentity = { _, _ in "-" }
+        inst.hotSigningIdentity = { _, _, _ in "-" }
 
         XCTAssertTrue(inst.install(framework: fw1, titleID: firstID, name: "Game One", archive: arch1).ok)
         try writeDeviceBeacon(teamID: team, expiresIn: 4 * 86400, nowEpoch: nowEpoch)
@@ -290,15 +358,15 @@ import XCTest
 
         // Parallel entry 3: multi-game installBatch uses hot push (0 xcodebuild).
         let arch2 = path("archives", secondID), arch3 = path("archives", thirdID)
-        try write(arch2 + "/romfs.img", "two")
-        try write(arch3 + "/romfs.img", "three")
+        try write(arch2 + "/romfs.img", "DMROMFS1-two")
+        try write(arch3 + "/romfs.img", "DMROMFS1-three")
         let batchOut = inst.installBatch([
             .init(framework: fw2, titleID: secondID, name: "Game Two", archive: arch2),
             .init(framework: fw3, titleID: thirdID, name: "Game Three", archive: arch3),
         ])
         XCTAssertTrue(batchOut.ok, batchOut.message)
         XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 0)
-        XCTAssertEqual(try String(contentsOfFile: container + "/\(ShellLibrary.defaultBundleID)/Documents/games/\(thirdID)/romfs.img", encoding: .utf8), "three")
+        XCTAssertEqual(try String(contentsOfFile: container + "/\(ShellLibrary.defaultBundleID)/Documents/games/\(thirdID)/romfs.img", encoding: .utf8), "DMROMFS1-three")
 
         // Fallback Boundary 1: < 24h left on 7-day profile -> falls back to xcodebuild so profile is renewed.
         try writeDeviceBeacon(teamID: team, expiresIn: 12 * 3600, nowEpoch: nowEpoch)
@@ -315,7 +383,7 @@ import XCTest
         // Fallback Boundary 3: no local certificate in keychain -> falls back to xcodebuild.
         try writeDeviceBeacon(teamID: team, expiresIn: 5 * 86400, nowEpoch: nowEpoch)
         var noCertInst = inst
-        noCertInst.signingIdentity = { _, _ in nil }
+        noCertInst.hotSigningIdentity = { _, _, _ in nil }
         try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
         XCTAssertTrue(noCertInst.installBuilt(framework: fw2, titleID: secondID, name: "Game Two").ok)
         XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 1)
@@ -338,13 +406,13 @@ import XCTest
         let fw1 = try makeSignableFramework(id: firstID, name: "First Game")
         let fw2 = try makeSignableFramework(id: secondID, name: "Second Game")
         let arch1 = path("archives", firstID)
-        try write(arch1 + "/romfs.img", "romfs-one")
+        try write(arch1 + "/romfs.img", "DMROMFS1-one")
 
         var inst = ShellInstaller(xcrun: xcrun, repo: repo, python: "/usr/bin/python3", root: root, device: device, team: team)
         inst.resources = nil
         inst.defaults = testDefaults
         inst.now = { fixedNow }
-        inst.signingIdentity = { _, _ in "-" }
+        inst.hotSigningIdentity = { _, _, _ in "-" }
         XCTAssertTrue(inst.allowHotInstall)
 
         XCTAssertTrue(inst.install(framework: fw1, titleID: firstID, name: "First Game", archive: arch1).ok)
@@ -362,5 +430,108 @@ import XCTest
         XCTAssertTrue(fullOut.ok, fullOut.message)
         XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 1, "disabled hot install must run full xcodebuild")
         XCTAssertEqual(calls.filter { $0.hasPrefix("devicectl device install app") }.count, 1)
+    }
+
+    func testIncompatibleBeaconFallsBackToFullBuildWithShellUpdatedNoteAcrossSingleAndBatch() throws {
+        let xcrun = try makeXcrun()
+        let repo = try makeRepo(chain: "108c5f92c3c4")
+        let root = path("shell-root")
+        let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let nowEpoch = Int64(fixedNow.timeIntervalSince1970)
+
+        let fw1 = try makeSignableFramework(id: firstID, name: "First Game")
+        let fw2 = try makeSignableFramework(id: secondID, name: "Second Game")
+        let fw3 = try makeSignableFramework(id: thirdID, name: "Third Game")
+        let arch1 = path("archives", firstID), arch2 = path("archives", secondID), arch3 = path("archives", thirdID)
+        try write(arch1 + "/romfs.img", "DMROMFS1-one")
+        try write(arch2 + "/romfs.img", "DMROMFS1-two")
+        try write(arch3 + "/romfs.img", "DMROMFS1-three")
+
+        var inst = ShellInstaller(xcrun: xcrun, repo: repo, python: "/usr/bin/python3", root: root, device: device, team: team)
+        inst.resources = nil
+        inst.defaults = testDefaults
+        inst.now = { fixedNow }
+        inst.hotSigningIdentity = { _, _, _ in "-" }
+        inst.lang = .zh
+
+        XCTAssertTrue(inst.install(framework: fw1, titleID: firstID, name: "First Game", archive: arch1).ok)
+
+        // Single-game install with legacy glueVersion 2 beacon -> full xcodebuild + devicectl install app + ZH update note.
+        try writeDeviceBeacon(teamID: team, glueVersion: 2, chain: "b-df1800562702", expiresIn: 5 * 86400, nowEpoch: nowEpoch)
+        try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+        let singleOut = inst.install(framework: fw2, titleID: secondID, name: "Second Game", archive: arch2)
+        XCTAssertTrue(singleOut.ok, singleOut.message)
+        XCTAssertTrue(singleOut.shellUpdated)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 1)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("devicectl device install app") }.count, 1)
+        XCTAssertTrue(singleOut.message.contains("已为 iPhone 更新游戏壳"), singleOut.message)
+
+        // Multi-game installBatch with mismatched chain beacon -> full xcodebuild + devicectl install app, single beacon check, EN update note.
+        inst.lang = .en
+        try writeDeviceBeacon(teamID: team, glueVersion: 3, chain: "b-df1800562702", expiresIn: 5 * 86400, nowEpoch: nowEpoch)
+        try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+        let batchOut = inst.installBatch([
+            .init(framework: fw2, titleID: secondID, name: "Second Game", archive: arch2),
+            .init(framework: fw3, titleID: thirdID, name: "Third Game", archive: arch3),
+        ])
+        XCTAssertTrue(batchOut.ok, batchOut.message)
+        XCTAssertTrue(batchOut.shellUpdated)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 1)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("devicectl device install app") }.count, 1)
+        XCTAssertEqual(calls.filter { $0.contains(ShellHotInstall.beaconRemotePath) }.count, 1,
+                       "installBatch must check device beacon once before falling back to full build")
+        XCTAssertTrue(batchOut.message.contains("Updated the game shell on iPhone"), batchOut.message)
+
+        // Disallowed or missing hot-push privilege (e.g. non-dev .p12/distribution shell without get-task-allow) must also
+        // forbid pushing into Documents/Frameworks and fall back to a full app bundle install across single & batch paths.
+        for unsupportedFlag in [false, nil] as [Bool?] {
+            try writeDeviceBeacon(teamID: team, glueVersion: 3, chain: "b-108c5f92c3c4",
+                                  expiresIn: 5 * 86400, nowEpoch: nowEpoch, allowsHotPush: unsupportedFlag)
+            try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+            let fullSingle = inst.install(framework: fw2, titleID: secondID, name: "Second Game", archive: arch2)
+            XCTAssertTrue(fullSingle.ok, fullSingle.message)
+            XCTAssertTrue(fullSingle.shellUpdated)
+            XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 1)
+            XCTAssertEqual(calls.filter { $0.hasPrefix("devicectl device install app") }.count, 1)
+            XCTAssertFalse(calls.contains { $0.contains("Documents/Frameworks/.staging-") },
+                           "must never push external frameworks to Documents/Frameworks when allowsHotPush is \(String(describing: unsupportedFlag))")
+
+            try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+            let fullBatch = inst.installBatch([
+                .init(framework: fw2, titleID: secondID, name: "Second Game", archive: arch2),
+                .init(framework: fw3, titleID: thirdID, name: "Third Game", archive: arch3),
+            ])
+            XCTAssertTrue(fullBatch.ok, fullBatch.message)
+            XCTAssertTrue(fullBatch.shellUpdated)
+            XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 1)
+            XCTAssertEqual(calls.filter { $0.hasPrefix("devicectl device install app") }.count, 1)
+            XCTAssertFalse(calls.contains { $0.contains("Documents/Frameworks/.staging-") })
+        }
+        // Certificate fingerprint missing or mismatched under the same team -> must also fall back to full bundle install.
+        try writeDeviceBeacon(teamID: team, glueVersion: 3, chain: "b-108c5f92c3c4",
+                              expiresIn: 5 * 86400, nowEpoch: nowEpoch, allowsHotPush: true, certSHA1: nil)
+        try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+        let missingCertOut = inst.install(framework: fw2, titleID: secondID, name: "Second Game", archive: arch2)
+        XCTAssertTrue(missingCertOut.ok, missingCertOut.message)
+        XCTAssertTrue(missingCertOut.shellUpdated)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 1)
+        XCTAssertFalse(calls.contains { $0.contains("Documents/Frameworks/.staging-") })
+
+        // When hotSigningIdentity enforces exact SHA-1 match and the local keychain holds a different cert for the same team,
+        // hot push is refused and full xcodebuild + app install runs without failing.
+        var mismatchedCertInst = inst
+        let otherSHA1 = String(repeating: "B", count: 40)
+        mismatchedCertInst.hotSigningIdentity = { beacon, _, _ in
+            beacon.certSHA1 == otherSHA1 ? "-" : nil
+        }
+        try writeDeviceBeacon(teamID: team, glueVersion: 3, chain: "b-108c5f92c3c4",
+                              expiresIn: 5 * 86400, nowEpoch: nowEpoch, allowsHotPush: true,
+                              certSHA1: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+        let mismatchOut = mismatchedCertInst.install(framework: fw2, titleID: secondID, name: "Second Game", archive: arch2)
+        XCTAssertTrue(mismatchOut.ok, mismatchOut.message)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, 1)
+        XCTAssertEqual(calls.filter { $0.hasPrefix("devicectl device install app") }.count, 1)
+        XCTAssertFalse(calls.contains { $0.contains("Documents/Frameworks/.staging-") })
     }
 }

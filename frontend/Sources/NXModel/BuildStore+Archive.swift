@@ -8,7 +8,7 @@ import NXCore
 extension BuildStore {
     // MARK: Archive
 
-    private struct IOSShaderSource: Sendable {
+    struct IOSShaderSource: Sendable {
         var path: String
         var gfxAPI: String?
         var chain: String?
@@ -77,22 +77,51 @@ extension BuildStore {
     /// shader trailer, and reclaim intermediate build files in `workDir`.
     /// `then` continues the build with the archive's folder (installing on a device or exporting the shared app).
     /// `titleID` names the game's title ID (the framework's title ID), falling back to the build key when omitted.
-    package func packArchive(workDir: String, titleID: String? = nil, then: @escaping (String) -> Void) {
+    package func packArchive(workDir: String, titleID: String? = nil, isFastRefresh: Bool? = nil, then: @escaping (String) -> Void) {
+        packArchiveWithOutcome(workDir: workDir, titleID: titleID, isFastRefresh: isFastRefresh) { outcome in
+            then(outcome.archiveDir)
+        }
+    }
+
+    package func packArchiveWithOutcome(
+        workDir: String,
+        titleID: String? = nil,
+        isFastRefresh: Bool? = nil,
+        then: @escaping (ArchivePackOutcome) -> Void
+    ) {
         buildingGame = true
         runningTarget = BuildTarget.ios
         if operation == nil { beginOperation(.building, game: gameName, titleID: titleID, destination: .target) }
         running = true
         archiveGeneration &+= 1
         let generation = archiveGeneration
-        let gamesRoot = effectiveOutputFolder + "/games"
+        let outFolder = effectiveOutputFolder
+        let gamesRoot = outFolder + "/games"
         let tid = titleID.flatMap { $0.isEmpty ? nil : $0 } ?? buildKey
         let retryName = (shellRetry?.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedFallbackName = RomFSArchive.cleanPackageGameName(gameName)
         let isIOSBuild = runningTarget != BuildTarget.mac
         let repoPath = repo.path
-        let pythonPath = deps.pythonPath
+        let pythonPath = resolveBuildPython()
         let runner = self.runner
         let externalImg = fastRefreshExternalImgPath
+        let knownArchive = activeQueuedArchivePath
+        let refreshRoot = refreshBuildsRoot
+        let seedRoot = seedCacheRoot
+        let shellCache = shellCachePath
+        let installDeviceID = devices.installDevice
+        let installDeviceName = installDeviceID.isEmpty ? "" : devices.deviceName(installDeviceID)
+        let snapshotDevices = devices.devices
+        let xcrunPath = devices.xcrun
+        let canAutoPullFromDevice = isIOSBuild && installsDirectly && !exportsShell && !installDeviceID.isEmpty
+        let cancelFlag = installCancel
+        let currentLang = localizer.lang
+        cancelFlag.set(false)
+        if canAutoPullFromDevice { installPhaseActive = true }
+        let forceRebuildTrailer = activeRunRebuiltShaders || activeQueuedRebuildsShaders
+        let runStartedAt = activeRunStartedAt
+        let deferPackaging = deferShellPackaging
+        let isFastRefresh = isFastRefresh ?? (fastRefreshActive || (externalImg?.isEmpty == false))
         fastRefreshExternalImgPath = nil
         let idx = 1000
 
@@ -105,25 +134,101 @@ extension BuildStore {
                     retryName: retryName, fallbackName: cleanedFallbackName, fm: fm
                 )
                 let folderName = RomFSArchive.archiveDirectoryName(gameName: resolvedName, titleID: tid, gamesRoot: gamesRoot, fm: fm)
-                let dest = gamesRoot + "/" + folderName
-                let targetImg = dest + "/" + folderName + ".img"
+                let canonicalDest = gamesRoot + "/" + folderName
+                let canonicalImg = canonicalDest + "/" + folderName + ".img"
 
-                Self.migrateLegacyArchiveIfNeeded(gamesRoot: gamesRoot, tid: tid, folderName: folderName, dest: dest, targetImg: targetImg, fm: fm)
+                Self.migrateLegacyArchiveIfNeeded(gamesRoot: gamesRoot, tid: tid, folderName: folderName, dest: canonicalDest, targetImg: canonicalImg, fm: fm)
 
-                if fm.fileExists(atPath: targetImg) {
-                    try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)
-                    try? (tid.uppercased() + "\n").write(toFile: dest + "/.titleid", atomically: true, encoding: .utf8)
+                var resolvedDest = canonicalDest
+                var resolvedImg = canonicalImg
+                var hasValidLocalImg = fm.fileExists(atPath: resolvedImg) && RomFSArchive.isValidPrimaryRomFSImage(atPath: resolvedImg)
+                if !hasValidLocalImg,
+                   (externalImg?.isEmpty != false),
+                   let fallback = Self.findFallbackLocalArchive(
+                       tid: tid,
+                       knownArchivePath: knownArchive,
+                       outDir: outFolder,
+                       refreshBuildsRoot: refreshRoot,
+                       prefillCandidates: [],
+                       fm: fm
+                   ) {
+                    resolvedDest = fallback.archiveDir
+                    resolvedImg = fallback.imgPath
+                    hasValidLocalImg = true
+                }
 
-                    let trailerOut: String?
-                    switch Self.injectIOSShaderTrailerIfNeeded(
-                        targetImg: targetImg, workDir: workDir, tid: tid, isIOSBuild: isIOSBuild,
-                        repoPath: repoPath, pythonPath: pythonPath, runner: runner, fm: fm
+                let shaderSrc = (!hasValidLocalImg && (externalImg?.isEmpty != false) && isIOSBuild)
+                    ? Self.locateIOSShaderSource(workDir: workDir, tid: tid, repoPath: repoPath, fm: fm)
+                    : nil
+                let needsShaderUpdate = isIOSBuild && (forceRebuildTrailer || (!isFastRefresh && shaderSrc != nil))
+                var pullFailureNote: String? = nil
+
+                if !hasValidLocalImg, (externalImg?.isEmpty != false), needsShaderUpdate, canAutoPullFromDevice {
+                    let pullRes = Self.pullDeviceImageIfOnline(
+                        deviceID: installDeviceID,
+                        snapshotDevices: snapshotDevices,
+                        xcrun: xcrunPath,
+                        shellCachePath: shellCache,
+                        seedRoot: seedRoot,
+                        repoPath: repoPath,
+                        tid: tid,
+                        gameName: resolvedName,
+                        outDir: outFolder,
+                        runner: runner,
+                        isCancelled: { cancelFlag.value },
+                        onStartingPull: { [weak self] in
+                            hop {
+                                guard let self, self.archiveGeneration == generation, !self.stopping else { return }
+                                let detail = String(format: self.t("prog.pullingDeviceImg"), installDeviceName)
+                                self.upsertArchiveStage(id: idx, state: .running, detail: detail)
+                                self.say(String(format: self.t("imgGuide.pulling"), installDeviceName))
+                            }
+                        }
+                    )
+                    if let pullRes {
+                        switch pullRes {
+                        case .success(let pulled):
+                            resolvedDest = pulled.archiveDir
+                            resolvedImg = pulled.imgPath
+                            hasValidLocalImg = true
+                        case .failure(.cancelled):
+                            hop {
+                                guard let self, self.archiveGeneration == generation else { return }
+                                self.installPhaseActive = false
+                                self.finishStoppedArchive()
+                            }
+                            return
+                        case .failure(let err):
+                            let reason = err.localizedReason { L10n.string($0, currentLang) }
+                            pullFailureNote = String(format: L10n.string("msg.devicePullFallbackMSL", currentLang), installDeviceName, reason)
+                        }
+                    }
+                }
+
+                if hasValidLocalImg {
+                    if cancelFlag.value {
+                        hop {
+                            guard let self, self.archiveGeneration == generation else { return }
+                            self.installPhaseActive = false
+                            self.finishStoppedArchive()
+                        }
+                        return
+                    }
+                    try? fm.createDirectory(atPath: resolvedDest, withIntermediateDirectories: true)
+                    try? (tid.uppercased() + "\n").write(toFile: resolvedDest + "/.titleid", atomically: true, encoding: .utf8)
+
+                    let trailerOutcome: TrailerInjectionOutcome
+                    switch Self.injectIOSShaderTrailer(
+                        targetImg: resolvedImg, workDir: workDir, tid: tid, isIOSBuild: isIOSBuild,
+                        repoPath: repoPath, pythonPath: pythonPath, runner: runner,
+                        forceReplace: forceRebuildTrailer, runStartedAt: runStartedAt, fm: fm
                     ) {
-                    case .success(let logLine):
-                        trailerOut = logLine
+                    case .success(let outcome):
+                        trailerOutcome = outcome
                     case .failure(let err):
                         hop {
                             guard let self, self.archiveGeneration == generation else { return }
+                            self.installPhaseActive = false
                             if self.stopping {
                                 self.finishStoppedArchive()
                                 return
@@ -132,42 +237,94 @@ extension BuildStore {
                         }
                         return
                     }
-                    let aocCount = Self.placeAddOnContentOnBackground(workDir: workDir, in: dest)
+                    let aocCount = Self.placeAddOnContentOnBackground(workDir: workDir, in: resolvedDest)
                     PostBuildCleanup.cleanWorkDirectory(workDir, removeExtractedRomFS: false, removeShellFramework: false)
                     hop {
                         guard let self, self.archiveGeneration == generation else { return }
+                        self.installPhaseActive = false
                         if self.stopping {
                             self.finishStoppedArchive()
                             return
                         }
-                        if let trailerOut, !trailerOut.isEmpty { self.say(trailerOut) }
-                        self.archivePath = dest
+                        if let line = trailerOutcome.logLine, !line.isEmpty { self.say(line) }
+                        let didUpdate = isIOSBuild && trailerOutcome.didWriteTrailer
+                        if !deferPackaging {
+                            self.needsReplaceOldImgReminder = didUpdate
+                            self.updatedImgPath = didUpdate ? resolvedImg : ""
+                        }
+                        self.archivePath = resolvedDest
                         self.upsertArchiveStage(id: idx, state: .done, detail: String(format: self.t("prog.archiveReused"), 1))
-                        self.say(String(format: self.t("msg.archiveReused"), dest))
+                        self.say(String(format: self.t("msg.archiveReused"), resolvedDest))
                         if aocCount > 0 { self.say(String(format: self.t("msg.aocCopied"), aocCount)) }
-                        then(dest)
+                        let outcome = ArchivePackOutcome(archiveDir: resolvedDest, primaryImgPath: resolvedImg, didUpdateImg: didUpdate, usedMSLFallback: false)
+                        self.recordActiveEntryArchiveOutcome(outcome)
+                        then(outcome)
                     }
                 } else {
                     var extNotes: [String] = []
+                    var externalResult: (succeeded: Bool, didWriteTrailer: Bool) = (false, false)
                     if isIOSBuild, let externalImg, !externalImg.isEmpty {
-                        Self.updateExternalImageTrailerInPlace(
+                        externalResult = Self.updateExternalImageTrailerInPlaceWithOutcome(
                             imgPath: externalImg, workDir: workDir, tid: tid,
-                            repoPath: repoPath, pythonPath: pythonPath, runner: runner, fm: fm,
+                            repoPath: repoPath, pythonPath: pythonPath, runner: runner,
+                            forceReplace: forceRebuildTrailer, runStartedAt: runStartedAt, fm: fm,
                             onNote: { extNotes.append($0) }
                         )
+                    }
+                    var fallbackMSLPath: String? = nil
+                    if !externalResult.succeeded, needsShaderUpdate, let shaderSrc {
+                        fallbackMSLPath = Self.stageMSLFallbackDirectory(shaderSourcePath: shaderSrc.path, dest: canonicalDest, tid: tid, fm: fm)
                     }
                     PostBuildCleanup.cleanWorkDirectory(workDir, removeExtractedRomFS: false, removeShellFramework: false)
                     hop {
                         guard let self, self.archiveGeneration == generation else { return }
+                        self.installPhaseActive = false
                         if self.stopping {
                             self.finishStoppedArchive()
                             return
                         }
+                        if let pullFailureNote { self.say(pullFailureNote) }
                         for note in extNotes where !note.isEmpty { self.say(note) }
-                        self.say(String(format: self.t("msg.archiveSkipped"), extract))
-                        self.upsertArchiveStage(id: idx, state: .done, detail: self.t("prog.noRomfs"))
-                        self.archivePath = ""
-                        then("")
+                        if externalResult.succeeded, let externalImg {
+                            let fileName = (externalImg as NSString).lastPathComponent
+                            self.say(String(format: self.t("imgGuide.externalUpdatedLog"), self.shortPath(externalImg)))
+                            self.upsertArchiveStage(
+                                id: idx,
+                                state: .done,
+                                detail: String(format: self.t("prog.externalImgUpdated"), fileName)
+                            )
+                            let didUpdate = externalResult.didWriteTrailer
+                            if !deferPackaging {
+                                self.needsReplaceOldImgReminder = didUpdate
+                                self.updatedImgPath = didUpdate ? externalImg : ""
+                            }
+                            self.archivePath = ""
+                            let outcome = ArchivePackOutcome(archiveDir: "", primaryImgPath: didUpdate ? externalImg : "", didUpdateImg: didUpdate, usedMSLFallback: false)
+                            self.recordActiveEntryArchiveOutcome(outcome)
+                            then(outcome)
+                        } else if let mslPath = fallbackMSLPath {
+                            self.say(self.t("msg.mslFallbackStaged"))
+                            self.upsertArchiveStage(id: idx, state: .done, detail: self.t("prog.mslFallbackStaged"))
+                            if !deferPackaging {
+                                self.needsReplaceOldImgReminder = true
+                                self.updatedImgPath = mslPath
+                            }
+                            self.archivePath = canonicalDest
+                            let outcome = ArchivePackOutcome(archiveDir: canonicalDest, primaryImgPath: mslPath, didUpdateImg: true, usedMSLFallback: true)
+                            self.recordActiveEntryArchiveOutcome(outcome)
+                            then(outcome)
+                        } else {
+                            self.say(String(format: self.t("msg.archiveSkipped"), extract))
+                            self.upsertArchiveStage(id: idx, state: .done, detail: self.t("prog.noRomfs"))
+                            if !deferPackaging {
+                                self.needsReplaceOldImgReminder = false
+                                self.updatedImgPath = ""
+                            }
+                            self.archivePath = ""
+                            let outcome = ArchivePackOutcome()
+                            self.recordActiveEntryArchiveOutcome(outcome)
+                            then(outcome)
+                        }
                     }
                 }
                 return
@@ -189,15 +346,17 @@ extension BuildStore {
 
             let stampPath = dest + "/.packstamp"
             if fm.fileExists(atPath: targetImg),
+               RomFSArchive.isValidPrimaryRomFSImage(atPath: targetImg),
                let stamp = try? String(contentsOfFile: stampPath, encoding: .utf8), !stamp.isEmpty,
                let reused = RomFSArchive.archiveReusable(source: romfs, version: v, stamp: stamp) {
-                let trailerOut: String?
-                switch Self.injectIOSShaderTrailerIfNeeded(
+                let trailerOutcome: TrailerInjectionOutcome
+                switch Self.injectIOSShaderTrailer(
                     targetImg: targetImg, workDir: workDir, tid: tid, isIOSBuild: isIOSBuild,
-                    repoPath: repoPath, pythonPath: pythonPath, runner: runner, fm: fm
+                    repoPath: repoPath, pythonPath: pythonPath, runner: runner,
+                    forceReplace: forceRebuildTrailer, runStartedAt: runStartedAt, fm: fm
                 ) {
-                case .success(let logLine):
-                    trailerOut = logLine
+                case .success(let outcome):
+                    trailerOutcome = outcome
                 case .failure(let err):
                     hop {
                         guard let self, self.archiveGeneration == generation else { return }
@@ -217,13 +376,19 @@ extension BuildStore {
                         self.finishStoppedArchive()
                         return
                     }
-                    if let trailerOut, !trailerOut.isEmpty { self.say(trailerOut) }
+                    if let line = trailerOutcome.logLine, !line.isEmpty { self.say(line) }
+                    let didUpdate = isIOSBuild && trailerOutcome.didWriteTrailer
+                    if !deferPackaging {
+                        self.needsReplaceOldImgReminder = didUpdate
+                        self.updatedImgPath = didUpdate ? targetImg : ""
+                    }
                     self.archivePath = dest
-                    self.stages.append(Stage(id: idx, name: self.t("prog.archive"), state: .done,
-                                             detail: String(format: self.t("prog.archiveReused"), reused)))
+                    self.upsertArchiveStage(id: idx, state: .done, detail: String(format: self.t("prog.archiveReused"), reused))
                     self.say(String(format: self.t("msg.archiveReused"), dest))
                     if aocCount > 0 { self.say(String(format: self.t("msg.aocCopied"), aocCount)) }
-                    then(dest)
+                    let outcome = ArchivePackOutcome(archiveDir: dest, primaryImgPath: targetImg, didUpdateImg: didUpdate, usedMSLFallback: false)
+                    self.recordActiveEntryArchiveOutcome(outcome)
+                    then(outcome)
                 }
                 return
             }
@@ -243,13 +408,14 @@ extension BuildStore {
                 }
                 do {
                     let placement = try PostBuildCleanup.placeImage(from: romfsImage, to: targetImg)
-                    let trailerOut: String?
-                    switch Self.injectIOSShaderTrailerIfNeeded(
+                    let trailerOutcome: TrailerInjectionOutcome
+                    switch Self.injectIOSShaderTrailer(
                         targetImg: targetImg, workDir: workDir, tid: tid, isIOSBuild: isIOSBuild,
-                        repoPath: repoPath, pythonPath: pythonPath, runner: runner, fm: fm
+                        repoPath: repoPath, pythonPath: pythonPath, runner: runner,
+                        forceReplace: forceRebuildTrailer, runStartedAt: runStartedAt, fm: fm
                     ) {
-                    case .success(let logLine):
-                        trailerOut = logLine
+                    case .success(let outcome):
+                        trailerOutcome = outcome
                     case .failure(let err):
                         hop {
                             guard let self, self.archiveGeneration == generation else { return }
@@ -269,7 +435,12 @@ extension BuildStore {
                             self.finishStoppedArchive()
                             return
                         }
-                        if let trailerOut, !trailerOut.isEmpty { self.say(trailerOut) }
+                        if let line = trailerOutcome.logLine, !line.isEmpty { self.say(line) }
+                        let didUpdate = isIOSBuild && (trailerOutcome.didWriteTrailer || (isFastRefresh && placement == .moved))
+                        if !deferPackaging {
+                            self.needsReplaceOldImgReminder = didUpdate
+                            self.updatedImgPath = didUpdate ? targetImg : ""
+                        }
                         switch placement {
                         case .reused:
                             self.upsertArchiveStage(id: idx, state: .done, detail: String(format: self.t("prog.archiveReused"), 1))
@@ -280,7 +451,9 @@ extension BuildStore {
                         }
                         if aocCount > 0 { self.say(String(format: self.t("msg.aocCopied"), aocCount)) }
                         self.archivePath = dest
-                        then(dest)
+                        let outcome = ArchivePackOutcome(archiveDir: dest, primaryImgPath: targetImg, didUpdateImg: didUpdate, usedMSLFallback: false)
+                        self.recordActiveEntryArchiveOutcome(outcome)
+                        then(outcome)
                     }
                 } catch {
                     hop {
@@ -311,7 +484,11 @@ extension BuildStore {
                 self.say(String(format: self.t("msg.archiveLog"), romfs, dest))
                 self.launchLegacyRomFSImagePack(
                     workDir: workDir, romfs: romfs, version: v, dest: dest, targetImg: targetImg,
-                    tid: tid, isIOSBuild: isIOSBuild, repoPath: repoPath, pythonPath: pythonPath,
+                    tid: tid, isIOSBuild: isIOSBuild, fastRefreshMode: isFastRefresh,
+                    deferPackaging: deferPackaging,
+                    forceReplaceTrailer: forceRebuildTrailer,
+                    runStartedAt: runStartedAt,
+                    repoPath: repoPath, pythonPath: pythonPath,
                     stageID: idx, generation: generation, then: then
                 )
             }
@@ -323,8 +500,9 @@ extension BuildStore {
             stages[i].state = state
             stages[i].detail = detail
         } else {
-            stages.append(Stage(id: id, name: t("prog.archive"), state: state, detail: detail))
+            stages.append(Stage(id: id, name: t("prog.archive"), state: state, detail: detail, nameKey: "prog.archive"))
         }
+        refreshOverallProgress(parsedTotal: nil)
     }
 
     private func failArchiveTrailer(stageID: Int, error: TrailerInjectionError) {
@@ -348,11 +526,13 @@ extension BuildStore {
 
     private func launchLegacyRomFSImagePack(
         workDir: String, romfs: String, version: String, dest: String, targetImg: String,
-        tid: String, isIOSBuild: Bool, repoPath: String, pythonPath: String, stageID: Int,
-        generation: Int, then: @escaping (String) -> Void
+        tid: String, isIOSBuild: Bool, fastRefreshMode: Bool, deferPackaging: Bool, forceReplaceTrailer: Bool, runStartedAt: Date?,
+        repoPath: String, pythonPath: String, stageID: Int,
+        generation: Int, then: @escaping (ArchivePackOutcome) -> Void
     ) {
         let engine = EngineLayout.root(repoPath)
-        let romfsPy = pythonPath.isEmpty ? "/usr/bin/python3" : pythonPath
+        let safePy = MacNativeGamesBuilder.isManagedUVPython(pythonPath) ? Toolchain.findPython().path : pythonPath
+        let romfsPy = safePy.isEmpty ? "/usr/bin/python3" : safePy
         let runner = self.runner
         let launch = ProcessLaunch(
             executable: romfsPy,
@@ -380,13 +560,14 @@ extension BuildStore {
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     let fm = FileManager.default
                     RomFSArchive.writeStamp(source: romfs, version: version, to: dest + "/.packstamp")
-                    let trailerOut: String?
-                    switch Self.injectIOSShaderTrailerIfNeeded(
+                    let trailerOutcome: TrailerInjectionOutcome
+                    switch Self.injectIOSShaderTrailer(
                         targetImg: targetImg, workDir: workDir, tid: tid, isIOSBuild: isIOSBuild,
-                        repoPath: repoPath, pythonPath: pythonPath, runner: runner, fm: fm
+                        repoPath: repoPath, pythonPath: pythonPath, runner: runner,
+                        forceReplace: forceReplaceTrailer, runStartedAt: runStartedAt, fm: fm
                     ) {
-                    case .success(let logLine):
-                        trailerOut = logLine
+                    case .success(let outcome):
+                        trailerOutcome = outcome
                     case .failure(let err):
                         hop {
                             guard let self, self.archiveGeneration == generation else { return }
@@ -406,11 +587,18 @@ extension BuildStore {
                             self.finishStoppedArchive()
                             return
                         }
-                        if let trailerOut, !trailerOut.isEmpty { self.say(trailerOut) }
+                        if let line = trailerOutcome.logLine, !line.isEmpty { self.say(line) }
+                        let didUpdate = isIOSBuild && (fastRefreshMode || trailerOutcome.didWriteTrailer)
+                        if !deferPackaging {
+                            self.needsReplaceOldImgReminder = didUpdate
+                            self.updatedImgPath = didUpdate ? targetImg : ""
+                        }
                         self.archivePath = dest
                         if aocCount > 0 { self.say(String(format: self.t("msg.aocCopied"), aocCount)) }
                         self.upsertArchiveStage(id: stageID, state: .done, detail: String(format: self.t("prog.archiveDone"), dest))
-                        then(dest)
+                        let outcome = ArchivePackOutcome(archiveDir: dest, primaryImgPath: targetImg, didUpdateImg: didUpdate, usedMSLFallback: false)
+                        self.recordActiveEntryArchiveOutcome(outcome)
+                        then(outcome)
                     }
                 }
             }
@@ -428,97 +616,9 @@ extension BuildStore {
         }
     }
 
-    // MARK: Legacy Migration & Trailer Injection
+    // MARK: Shader Source & Trailer Injection
 
-    private nonisolated static func sameInode(_ a: String, _ b: String) -> Bool {
-        var sa = stat(), sb = stat()
-        guard stat(a, &sa) == 0, stat(b, &sb) == 0 else {
-            return URL(fileURLWithPath: a).standardizedFileURL == URL(fileURLWithPath: b).standardizedFileURL
-        }
-        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino
-    }
-
-    private nonisolated static func moveOrCopyReplacing(from src: String, to dst: String, fm: FileManager) -> Bool {
-        do {
-            try fm.moveItem(atPath: src, toPath: dst)
-            return true
-        } catch {
-            let parent = (dst as NSString).deletingLastPathComponent
-            let partial = parent + "/." + (dst as NSString).lastPathComponent + ".migrate-" + UUID().uuidString
-            defer { try? fm.removeItem(atPath: partial) }
-            do {
-                try fm.copyItem(atPath: src, toPath: partial)
-                try fm.moveItem(atPath: partial, toPath: dst)
-                try? fm.removeItem(atPath: src)
-                return true
-            } catch {
-                return false
-            }
-        }
-    }
-
-    private nonisolated static func migrateLegacyArchiveIfNeeded(
-        gamesRoot: String,
-        tid: String,
-        folderName: String,
-        dest: String,
-        targetImg: String,
-        fm: FileManager
-    ) {
-        guard !tid.isEmpty else { return }
-        // Same-folder upgrade: `<games>/<TID>/romfs.img` -> `<games>/<TID>/<TID>.img`.
-        let legacySameFolderImg = dest + "/romfs.img"
-        if folderName.caseInsensitiveCompare("romfs") != .orderedSame,
-           !fm.fileExists(atPath: targetImg),
-           fm.fileExists(atPath: legacySameFolderImg),
-           !sameInode(legacySameFolderImg, targetImg) {
-            if moveOrCopyReplacing(from: legacySameFolderImg, to: targetImg, fm: fm) {
-                RomFSArchive.copyImageIdentity(of: legacySameFolderImg, to: targetImg)
-                try? fm.removeItem(atPath: legacySameFolderImg + ".id")
-            }
-        }
-
-        // Cross-folder migration: `<games>/<tid>/` -> `<games>/<folderName>/`.
-        var checked = Set<String>()
-        for candidateName in [tid, tid.uppercased(), tid.lowercased()] where checked.insert(candidateName).inserted {
-            let legacyDir = gamesRoot + "/" + candidateName
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: legacyDir, isDirectory: &isDir), isDir.boolValue else { continue }
-            guard !sameInode(legacyDir, dest) else { continue }
-            let legacyImg = fm.fileExists(atPath: legacyDir + "/romfs.img")
-                ? (legacyDir + "/romfs.img")
-                : RomFSArchive.primaryImagePath(in: legacyDir, fm: fm)
-            guard let legacyImg, fm.fileExists(atPath: legacyImg) else { continue }
-            try? fm.createDirectory(atPath: dest, withIntermediateDirectories: true)
-
-            if !fm.fileExists(atPath: targetImg) {
-                if moveOrCopyReplacing(from: legacyImg, to: targetImg, fm: fm) {
-                    RomFSArchive.copyImageIdentity(of: legacyImg, to: targetImg)
-                    try? fm.removeItem(atPath: legacyImg + ".id")
-                }
-            }
-            let legacyStamp = legacyDir + "/.packstamp"
-            let destStamp = dest + "/.packstamp"
-            if fm.fileExists(atPath: legacyStamp), !fm.fileExists(atPath: destStamp) {
-                _ = moveOrCopyReplacing(from: legacyStamp, to: destStamp, fm: fm)
-            }
-            let legacyAOC = legacyDir + "/aoc"
-            let destAOC = dest + "/aoc"
-            if fm.fileExists(atPath: legacyAOC), !fm.fileExists(atPath: destAOC) {
-                _ = moveOrCopyReplacing(from: legacyAOC, to: destAOC, fm: fm)
-            }
-            let remaining = (try? fm.contentsOfDirectory(atPath: legacyDir)) ?? []
-            let disposable: Set<String> = [".DS_Store", ".titleid", ".packstamp"]
-            if remaining.allSatisfy({ disposable.contains($0) }) {
-                for item in remaining {
-                    try? fm.removeItem(atPath: legacyDir + "/" + item)
-                }
-                try? fm.removeItem(atPath: legacyDir)
-            }
-        }
-    }
-
-    private nonisolated static func locateIOSShaderSource(
+    nonisolated static func locateIOSShaderSource(
         workDir: String,
         tid: String,
         repoPath: String,
@@ -642,58 +742,15 @@ extension BuildStore {
         runner: ProcessRunner,
         fm: FileManager
     ) -> Result<String?, TrailerInjectionError> {
-        guard let shaderSource = locateIOSShaderSource(workDir: workDir, tid: tid, repoPath: repoPath, fm: fm),
-              isIOSBuild else {
-            return .success(nil)
-        }
-
-        let resolvedPy = pythonPath.isEmpty ? Toolchain.findPython().path : pythonPath
-        let py = resolvedPy.isEmpty ? "/usr/bin/python3" : resolvedPy
-        let tool = EngineLayout.root(repoPath) + "/" + RepoLayout.romfsImageTool
-        let env = ["PATH": BuildCommands.toolPath("/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", python: py)]
-            .merging(BundledTools.environment(for: py)) { $1 }
-
-        // FIRST run romfs_image.py --inspect-msl <targetImg>
-        var initialHasTrailer = false
-        let inspectRes = runner.capture(ProcessLaunch(
-            executable: py, arguments: ["-I", tool, "--inspect-msl", targetImg], environment: env, mergesErrors: true
-        ))
-        if inspectRes.ok,
-           let status = BuildSeedCache.parseTrailerStatus(from: inspectRes.out) {
-            initialHasTrailer = status.hasTrailer
-            if BuildSeedCache.shouldSkipTrailerInjection(
-                status: status, gfxAPI: shaderSource.gfxAPI, chain: shaderSource.chain, multiProgram: shaderSource.multiProgram
-            ) {
-                // 0 disk I/O!
-                return .success(nil)
-            }
-        }
-
-        do {
-            try PostBuildCleanup.breakHardLinksIfNeeded(at: targetImg, fm: fm)
-        } catch {
-            return .failure(TrailerInjectionError(status: 1, message: error.localizedDescription))
-        }
-
-        func run(modeFlag: String) -> ProcessResult {
-            var args = ["-I", tool, modeFlag, targetImg, shaderSource.path]
-            if let api = shaderSource.gfxAPI, !api.isEmpty { args += ["--gfx-api", api] }
-            if let chain = shaderSource.chain, !chain.isEmpty { args += ["--chain", chain] }
-            if shaderSource.multiProgram { args.append("--multi-program") }
-            return runner.capture(ProcessLaunch(executable: py, arguments: args, environment: env, mergesErrors: true))
-        }
-
-        let primaryMode = initialHasTrailer ? "--replace-msl" : "--append-msl"
-        var result = run(modeFlag: primaryMode)
-        if !result.ok {
-            let fallbackMode = initialHasTrailer ? "--append-msl" : "--replace-msl"
-            result = run(modeFlag: fallbackMode)
-        }
-        let text = result.out.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard result.ok else {
-            let code: Int32 = result.status == 0 ? 1 : result.status
-            return .failure(TrailerInjectionError(status: code, message: text))
-        }
-        return .success(text.isEmpty ? nil : text)
+        injectIOSShaderTrailer(
+            targetImg: targetImg,
+            workDir: workDir,
+            tid: tid,
+            isIOSBuild: isIOSBuild,
+            repoPath: repoPath,
+            pythonPath: pythonPath,
+            runner: runner,
+            fm: fm
+        ).map(\.logLine)
     }
 }

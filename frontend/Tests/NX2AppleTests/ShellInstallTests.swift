@@ -251,7 +251,7 @@ import NXModel
 
     func testDiffByPathAndSizeSkippingDotFiles() throws {
         let archive = path("games", titleID)
-        try write(archive + "/romfs.img", "0123456789")
+        try write(archive + "/romfs.img", "DMROMFS189")
         try write(archive + "/aoc/1.img", "abcd")
         try write(archive + "/.packstamp", "stamp")
         let local = ShellInstall.localFiles(in: archive)
@@ -282,7 +282,7 @@ import NXModel
                 XCTAssertFalse(text.contains(";") || text.contains("；"), key)
             }
         }
-        XCTAssertEqual(L10n.string("build.iosNote", .en), "One app on your iPhone or iPad for all your games.")
+        XCTAssertEqual(L10n.string("build.iosNote", .en), "One iOS app for all your games.")
     }
 
     // ---- the stand-ins ----
@@ -454,7 +454,7 @@ import NXModel
         try write(framework + "/game.manifest.json", "{}")
         try write(framework + "/DmGame\(titleID)", "executable")
         let archive = path("out/games", titleID)
-        try write(archive + "/romfs.img", "0123456789")
+        try write(archive + "/romfs.img", "DMROMFS189")
         try write(archive + "/aoc/1.img", "abcd")
         try write(archive + "/.packstamp", "stamp")
         let made = Fixture(xcrun: try makeXcrun(), repo: try makeRepo(), framework: framework, archive: archive, root: path("shell-root"))
@@ -578,7 +578,7 @@ import NXModel
         XCTAssertEqual(r.status, 0, r.output)
         XCTAssertTrue(r.output.contains("OK: Installed on"), r.output)
         let games = container + "/\(bundle)/Documents/games/\(titleID)"
-        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "DMROMFS189")
         XCTAssertEqual(try String(contentsOfFile: games + "/aoc/1.img"), "abcd")
         XCTAssertFalse(fm.fileExists(atPath: games + "/.packstamp"))
         XCTAssertEqual(copies().count, 2)
@@ -606,7 +606,7 @@ import NXModel
         XCTAssertEqual(copies().count, 3)
         XCTAssertTrue(copies().last?.contains("--destination Documents/games/\(titleID)/aoc/1.img") ?? false)
         XCTAssertEqual(try String(contentsOfFile: games + "/aoc/1.img"), "abcdef")
-        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "DMROMFS189")
         XCTAssertEqual(try String(contentsOfFile: save), "my save")
 
         XCTAssertFalse(calls.contains { $0.contains("--remove-existing-content") })
@@ -704,7 +704,7 @@ import NXModel
         XCTAssertEqual(builds.count, 2)
         XCTAssertTrue(builds[0].contains("PRODUCT_BUNDLE_IDENTIFIER=org.nxnative.shell build"))
         XCTAssertTrue(builds[1].contains("PRODUCT_BUNDLE_IDENTIFIER=\(variant) build"))
-        XCTAssertEqual(try String(contentsOfFile: container + "/\(variant)/Documents/games/\(titleID)/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: container + "/\(variant)/Documents/games/\(titleID)/romfs.img"), "DMROMFS189")
 
         r = run(f)   // the plain identifier is not tried again
         XCTAssertEqual(r.status, 0, r.output)
@@ -1011,7 +1011,7 @@ import NXModel
         XCTAssertTrue(r.ok && !r.copySkipped, r.message)
         XCTAssertEqual(waits, [true, false])
         XCTAssertEqual(copies().count, 2)
-        XCTAssertEqual(try String(contentsOfFile: container + "/org.nxnative.shell/Documents/games/\(titleID)/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: container + "/org.nxnative.shell/Documents/games/\(titleID)/romfs.img"), "DMROMFS189")
     }
 
     func testCancellingTheWaitCopiesNothing() throws {
@@ -1054,7 +1054,7 @@ import NXModel
         XCTAssertTrue(r.message.contains("The game data on Z is incomplete: ERROR: The device is locked."), r.message)
         XCTAssertTrue(r.message.hasSuffix("Retry finishes it."), r.message)
         XCTAssertEqual(try String(contentsOfFile: games + "/aoc/1.img"), "abcd")
-        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "01234")   // a short file on the device
+        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "DMROM")   // a short file on the device
         let signs = calls.filter { $0.hasPrefix("xcodebuild") }.count, installs = calls.filter { $0.hasPrefix("devicectl device install") }.count
 
         try fm.removeItem(atPath: state + "/fail-on")
@@ -1063,7 +1063,7 @@ import NXModel
         XCTAssertTrue(r.ok, r.message)
         XCTAssertEqual(copies().count - before, 1, "only the short romfs.img")
         XCTAssertTrue(copies().last?.contains("Documents/games/\(titleID)/romfs.img") ?? false)
-        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "DMROMFS189")
         XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, signs, "Retry does not sign again")
         XCTAssertEqual(calls.filter { $0.hasPrefix("devicectl device install") }.count, installs, "or install again")
 
@@ -1140,7 +1140,7 @@ import NXModel
         var r = install(i, f)
         XCTAssertEqual(r.failure, .shellDataIncomplete)
         XCTAssertTrue(log.contains("The large files go over in 3 parts. The shared app joins them when it next opens."), log)
-        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img.nxpart.0000.0003"), "0123")
+        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img.nxpart.0000.0003"), "DMRO")
         XCTAssertFalse(fm.fileExists(atPath: games + "/romfs.img"), "the whole file never goes over")
         XCTAssertEqual(try String(contentsOfFile: games + "/aoc/1.img"), "abcd", "a file of one part goes whole")
 
@@ -1150,14 +1150,14 @@ import NXModel
         XCTAssertTrue(r.ok, r.message)
         XCTAssertEqual(copies().count - before, 2, "the short second part and the third, not the first")
         XCTAssertEqual(r.copied, 2)
-        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img.nxpart.0001.0003"), "4567")
+        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img.nxpart.0001.0003"), "MFS1")
         XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img.nxpart.0002.0003"), "89")
 
         // before the app has joined them, the parts count as the data
         XCTAssertEqual(i.installData(titleID: titleID, archive: f.archive).copied, 0)
         // and after
         try joinOnDevice(games, file: "romfs.img")
-        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "DMROMFS189")
         let after = i.installData(titleID: titleID, archive: f.archive)
         XCTAssertEqual(after.copied, 0)
         XCTAssertEqual(after.message, "Installed on Z, the game data was already on the device")
@@ -1174,7 +1174,7 @@ import NXModel
         // an app that never said it joins parts: the 10-byte image fits one copy, so it goes whole
         XCTAssertEqual(i.copyGameData(titleID: titleID, archive: f.archive, app: "", bundleID: "org.nxnative.shell",
                                       outcome: .init(ok: true, message: "")).copied, 2)
-        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: games + "/romfs.img"), "DMROMFS189")
         XCTAssertTrue(calls.contains { $0.contains("--source Documents/shell-features.txt") })
 
         // too large for one copy: parts all the same
@@ -1480,7 +1480,7 @@ import NXModel
         XCTAssertTrue(model.buildingGame, "retrying the data copy keeps buildingGame true so BuildRecorder and BuildNotifications record the completed iOS build")
         XCTAssertEqual(model.installedOn, device)
         XCTAssertEqual(calls.filter { $0.hasPrefix("xcodebuild") }.count, signs)
-        XCTAssertEqual(try String(contentsOfFile: container + "/org.nxnative.shell/Documents/games/\(titleID)/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: container + "/org.nxnative.shell/Documents/games/\(titleID)/romfs.img"), "DMROMFS189")
     }
 
     @MainActor func testShellTargetWithoutDeviceStopsBeforeBuilding() throws {
@@ -1504,7 +1504,7 @@ import NXModel
         try write(secondFramework + "/game.manifest.json", "{}")
         try write(secondFramework + "/DmGame\(secondID)", "executable")
         let secondArchive = path("out/games", secondID)
-        try write(secondArchive + "/romfs.img", "second")
+        try write(secondArchive + "/romfs.img", "DMROMFS1-second")
 
         var first = installer(f)
         first.decideCopy = { _ in .skip }
@@ -1566,7 +1566,7 @@ import NXModel
 
     @MainActor func testInstallShellForwardsCompileSignInstallAndWeightedTransferProgressToBuildStoreStages() throws {
         let f = try makeFixture()
-        try write(f.archive + "/romfs.img", String(repeating: "a", count: 60))
+        try write(f.archive + "/romfs.img", "DMROMFS1" + String(repeating: "a", count: 52))
         try write(f.archive + "/aoc/1.img", String(repeating: "b", count: 40))
 
         let customXcrun = path("xcrun-progress")
@@ -1628,7 +1628,7 @@ import NXModel
         var partStages: [ShellStage] = []
         var partBytes: [(Int64, Int64)] = []
         let partArchive = path("out/part-games", titleID)
-        try write(partArchive + "/romfs.img", String(repeating: "z", count: 25))
+        try write(partArchive + "/romfs.img", "DMROMFS1" + String(repeating: "z", count: 17))
         var chunked = installer(custom)
         chunked.partSize = 10
         chunked.stage = { partStages.append($0) }
@@ -1673,13 +1673,136 @@ import NXModel
         try write(deviceGameDir + "/romfs.img", "legacy-romfs-copy")
 
         let namedArchive = path("out/games/Hades")
-        try write(namedArchive + "/Hades.img", "fresh-hades-payload")
+        try write(namedArchive + "/Hades.img", "DMROMFS1-fresh-hades")
         try write(namedArchive + "/aoc/dlc1.img", "dlc-payload")
 
         let outcome = i.installData(titleID: titleID, archive: namedArchive)
         XCTAssertTrue(outcome.ok, outcome.message)
-        XCTAssertEqual(try String(contentsOfFile: deviceGameDir + "/romfs.img", encoding: .utf8), "fresh-hades-payload")
+        XCTAssertEqual(try String(contentsOfFile: deviceGameDir + "/romfs.img", encoding: .utf8), "DMROMFS1-fresh-hades")
         XCTAssertEqual(try String(contentsOfFile: deviceGameDir + "/aoc/dlc1.img", encoding: .utf8), "dlc-payload")
         XCTAssertFalse(fm.fileExists(atPath: deviceGameDir + "/Hades.img"))
+    }
+
+    @MainActor func testFastRefreshIncompatibleBeaconFallsBackToFullBuildAndReportsUpdatedShell() throws {
+        let f = try fixtureWithRomFSTool()
+        try write(f.repo + "/dm/gfx/nvn/dmsh_chain.h", "#define DMSH_CHAIN \"108c5f92c3c4\"\n")
+        let seedDir = path("seed-cache", titleID)
+        try write(seedDir + "/game_seed.json", """
+        {"schema": 1, "title_id": "\(titleID)", "chain": "108c5f92c3c4", "romfs_identity": "id-1"}
+        """)
+        let outDir = path("fast-out")
+        let prebuiltImg = outDir + "/games/\(titleID)/romfs.img"
+        try fm.createDirectory(atPath: (prebuiltImg as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try romfsImage().write(to: URL(fileURLWithPath: prebuiltImg))
+        try fm.createDirectory(atPath: seedDir, withIntermediateDirectories: true)
+        try romfsImage().write(to: URL(fileURLWithPath: seedDir + "/romfs.img"))
+
+        var initial = installer(f)
+        initial.decideCopy = { _ in .skip }
+        XCTAssertTrue(install(initial, f).ok)
+
+        // Device holds an older v1.5.0 shared shell beacon (glueVersion 2, older shader chain).
+        let beaconJSON = """
+        {"schema":1,"glueVersion":2,"bundleID":"\(ShellLibrary.defaultBundleID)","teamID":"\(team)","chain":"b-df1800562702","version":"1.5.0","expiresAtEpoch":\(Int64(Date().timeIntervalSince1970) + 5 * 86400)}
+        """
+        try write(container + "/\(ShellLibrary.defaultBundleID)/\(ShellHotInstall.beaconRemotePath)", beaconJSON)
+        try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+
+        testDefaults.set(f.root, forKey: "shellRoot")
+        testDefaults.set(seedDir.replacingOccurrences(of: "/\(titleID)", with: ""), forKey: "seedCacheDirectory")
+        let modelStores = try makeModel(f)
+        try write(f.repo + "/scripts/build_ipa_from_nsp.py", """
+        #!/usr/bin/env python3
+        import json, os, sys
+        if '--from-seed' in sys.argv:
+            wd = sys.argv[sys.argv.index('--work-dir') + 1]
+            tid = sys.argv[sys.argv.index('--title-id') + 1]
+            fw = os.path.join(wd, 'shell-framework', f'DmGame{tid}.framework')
+            os.makedirs(fw, exist_ok=True)
+            open(os.path.join(fw, f'DmGame{tid}'), 'w').write('exe')
+            json.dump({'title_id': tid, 'framework': f'DmGame{tid}.framework', 'framework_executable': f'DmGame{tid}', 'loader': 'FH'},
+                      open(os.path.join(fw, 'game.manifest.json'), 'w'))
+            sys.exit(0)
+        print('Usage: --from-seed')
+        """)
+        modelStores.localizer.lang = .zh
+        modelStores.deviceStore.postBuildTransferMode = .skip
+        let model = modelStores.build
+        let finished = expectation(description: "Fast refresh falls back to full build")
+        let sub = model.$done.filter { $0 }.prefix(1).sink { _ in finished.fulfill() }
+        model.startFastRefresh(titleID: titleID, target: 1, outDir: outDir, gameName: "Fast Game", externalImgPath: prebuiltImg)
+        wait(for: [finished], timeout: 30)
+        withExtendedLifetime(sub) {}
+
+        let recordedCalls = try String(contentsOfFile: state + "/calls.txt", encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(recordedCalls.filter { $0.hasPrefix("xcodebuild") }.count, 1, "fast refresh with incompatible beacon must rebuild full shell")
+        XCTAssertEqual(recordedCalls.filter { $0.hasPrefix("devicectl device install app") }.count, 1)
+        XCTAssertTrue(model.shellUpdatedOnDevice)
+        XCTAssertTrue(model.doneNote.contains("已为 iPhone 更新游戏壳"), model.doneNote)
+    }
+
+    @MainActor func testResignWithOutdatedDeviceBeaconOrStaleProjectStampUpgradesShellAndReportsNote() throws {
+        let f = try makeFixture()
+        try write(f.repo + "/dm/gfx/nvn/dmsh_chain.h", "#define DMSH_CHAIN \"108c5f92c3c4\"\n")
+        var first = installer(f)
+        first.decideCopy = { _ in .skip }
+        XCTAssertTrue(install(first, f).ok)
+
+        testDefaults.set(f.root, forKey: "shellRoot")
+        let modelStores = try makeModel(f)
+        modelStores.localizer.lang = .zh
+        let model = modelStores.build
+        let app = ShellInstall.appPath(root: f.root)
+        let nowEpoch = Int64(Date().timeIntervalSince1970)
+
+        // Scenario A: games unchanged (projectNeedsUpdate == false), but device beacon reports legacy glueVersion 2 -> must regenerate project & upgrade shell.
+        let legacyBeacon = """
+        {"schema":1,"glueVersion":2,"bundleID":"\(ShellLibrary.defaultBundleID)","teamID":"\(team)","chain":"b-df1800562702","version":"1.5.0","expiresAtEpoch":\(nowEpoch + 5 * 86400)}
+        """
+        try write(container + "/\(ShellLibrary.defaultBundleID)/\(ShellHotInstall.beaconRemotePath)", legacyBeacon)
+        try "".write(toFile: state + "/calls.txt", atomically: true, encoding: .utf8)
+        let marker = f.root + "/project/stale-sentinel"
+        try write(marker, "old")
+        try write(f.repo + "/frontend-ios/Shell/build_shell.sh",
+                  try String(contentsOfFile: f.repo + "/frontend-ios/Shell/build_shell.sh", encoding: .utf8) + "\nrm -f \"$SHELL_DIR/stale-sentinel\"\n")
+
+        let expA = expectation(description: "Resign upgrades legacy device shell")
+        model.resignOnDevice(app: app, device: device) { expA.fulfill() }
+        wait(for: [expA], timeout: 30)
+
+        XCTAssertFalse(fm.fileExists(atPath: marker), "resign with outdated device shell must regenerate shell project")
+        XCTAssertTrue(model.shellUpdatedOnDevice)
+        XCTAssertTrue(model.doneNote.contains("已续签并安装到 iPhone"), model.doneNote)
+        XCTAssertTrue(model.doneNote.contains("已为 iPhone 更新游戏壳"), model.doneNote)
+        let callsA = try String(contentsOfFile: state + "/calls.txt", encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(callsA.filter { $0.hasPrefix("xcodebuild") }.count, 1)
+        XCTAssertEqual(callsA.filter { $0.hasPrefix("devicectl device install app") }.count, 1)
+
+        // Scenario B: no device beacon on disk, but .shell-stamp.json missing (older launcher project) -> resign regenerates & reports shell update.
+        try fm.removeItem(atPath: container + "/\(ShellLibrary.defaultBundleID)/\(ShellHotInstall.beaconRemotePath)")
+        try fm.removeItem(atPath: ShellHotInstall.projectStampFile(root: f.root))
+        modelStores.localizer.lang = .en
+        let expB = expectation(description: "Resign upgrades missing stamp")
+        model.resignOnDevice(app: app, device: device) { expB.fulfill() }
+        wait(for: [expB], timeout: 30)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ShellHotInstall.projectStampFile(root: f.root)))
+        XCTAssertTrue(model.shellUpdatedOnDevice)
+        XCTAssertTrue(model.doneNote.contains("Re-signed and installed on iPhone"), model.doneNote)
+        XCTAssertTrue(model.doneNote.contains("Updated the game shell on iPhone"), model.doneNote)
+
+        // Scenario C: up-to-date stamp and matching device beacon -> plain resign without regenerating project or showing shell-updated note.
+        let currentBeacon = """
+        {"schema":1,"glueVersion":\(ShellHotInstall.glueVersion),"bundleID":"\(ShellLibrary.defaultBundleID)","teamID":"\(team)","chain":"b-108c5f92c3c4","version":"1.5.1","expiresAtEpoch":\(nowEpoch + 5 * 86400),"allowsHotPush":true,"certSHA1":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+        """
+        try write(container + "/\(ShellLibrary.defaultBundleID)/\(ShellHotInstall.beaconRemotePath)", currentBeacon)
+        try write(marker, "keep-me")
+        let expC = expectation(description: "Resign with current shell stays plain")
+        model.resignOnDevice(app: app, device: device) { expC.fulfill() }
+        wait(for: [expC], timeout: 30)
+
+        XCTAssertTrue(fm.fileExists(atPath: marker), "plain resign with matching project stamp and beacon skips regenerating project")
+        XCTAssertFalse(model.shellUpdatedOnDevice)
+        XCTAssertEqual(model.doneNote, "Re-signed and installed on iPhone")
     }
 }

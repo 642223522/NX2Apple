@@ -20,8 +20,8 @@ final class SettingsAndOptionsStructureTests: IsolatedDefaultsTestCase {
     }
 
     func testEachSettingGoesToOnePart() {
-        for env in ["DM_LANG", "DM_FULLSCREEN", "DM_RUMBLE", "DM_RUMBLE_GAIN", "DM_PICTURE_FIT"] { XCTAssertEqual(LaunchCategory.of(setting(env)), .game, env) }
-        for env in ["DM_FPS_TARGET", "DM_RENDER_SCALE", "DM_OPMODE", "DM_PRESENT_UPSCALE", "DM_PSO_PREBUILD"] { XCTAssertEqual(LaunchCategory.of(setting(env)), .performance, env) }
+        for env in ["DM_NVN_TEX_MIP_SKIP", "DM_LANG", "DM_FULLSCREEN", "DM_RUMBLE", "DM_RUMBLE_GAIN", "DM_PICTURE_FIT"] { XCTAssertEqual(LaunchCategory.of(setting(env)), .game, env) }
+        for env in ["DM_FPS_TARGET", "DM_PRESENT_INTERVAL", "DM_FRAMEGEN", "DM_RENDER_SCALE", "DM_OPMODE", "DM_PRESENT_UPSCALE", "DM_PSO_PREBUILD"] { XCTAssertEqual(LaunchCategory.of(setting(env)), .performance, env) }
         XCTAssertEqual(LaunchCategory.of(setting("DM_NEW", section: "Performance")), .performance, "a setting this table does not know follows its section")
         XCTAssertEqual(LaunchCategory.of(setting("DM_NEW", section: "Controls")), .game)
         XCTAssertEqual(LaunchCategory.of(setting("DM_NEW")), .game)
@@ -42,33 +42,6 @@ final class SettingsAndOptionsStructureTests: IsolatedDefaultsTestCase {
         XCTAssertEqual(LauncherSheet.maxHeight(screen: 1600), 720)
         XCTAssertEqual(LauncherSheet.maxHeight(screen: 700), 620)
         XCTAssertEqual(LauncherSheet.width, 680)
-    }
-
-    func testAppearanceFollowsTheSystemUntilAChoiceIsSaved() {
-        XCTAssertEqual(LauncherAppearance.load(testDefaults), .system)
-        XCTAssertNil(LauncherAppearance.system.scheme)
-        LauncherAppearance.light.save(testDefaults)
-        XCTAssertEqual(LauncherAppearance.load(testDefaults), .light)
-        XCTAssertEqual(LauncherAppearance.dark.scheme, .dark)
-        XCTAssertEqual(LauncherAppearance.allCases.map(\.rawValue), ["system", "light", "dark"])
-    }
-
-    func testLightPaletteKeepsTextReadable() {
-        for value in LauncherPalette.lightValues {
-            XCTAssertGreaterThanOrEqual(LauncherPalette.contrast(value.color, value.on), 4.5, value.name)
-        }
-    }
-
-    func testTheTwoAppearancesResolveToTheirOwnColors() {
-        func resolved(_ color: Color, _ name: NSAppearance.Name) -> NSColor {
-            var result = NSColor.clear
-            NSAppearance(named: name)!.performAsCurrentDrawingAppearance { result = NSColor(color).usingColorSpace(.sRGB)! }
-            return result
-        }
-        let dark = resolved(LauncherPalette.surface, .darkAqua), light = resolved(LauncherPalette.surface, .aqua)
-        XCTAssertEqual(Double(light.redComponent), 1, accuracy: 0.01)
-        XCTAssertEqual(Double(dark.redComponent), 0.10, accuracy: 0.01)
-        XCTAssertEqual(Double(resolved(LauncherPalette.background, .aqua).redComponent), Double(0xF2) / 255, accuracy: 0.01)
     }
 
     func testConsoleKeepsItsOwnDarkSurface() throws {

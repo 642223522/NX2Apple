@@ -148,16 +148,20 @@ package enum ShellInstall {
     }
 
     /// Copies the game's banner into its framework as banner.<ext>, the picture the shell's library shows: the player's own pick,
-    /// else the eShop banner the launcher caches per title ID (ArtworkStore). The cache is only read. Without either, an older
-    /// banner is removed and the library shows the framework's icon.png. Returns the picture used.
-    @discardableResult static func placeBanner(titleID: String, framework: String, banners: URL, picked: String?,
-                                               fm: FileManager = .default) -> String? {
-        let source = [picked, BannerCache.cached(titleID, in: banners)?.path].compactMap { $0 }.first { !$0.isEmpty && fm.fileExists(atPath: $0) }
+    /// else the cached banner (optionally fetched on demand via `ensureCached`). When the framework has no `icon.png`, generates
+    /// a 512×512 square PNG fallback from the placed banner. Returns the picture used.
+    @discardableResult package static func placeBanner(titleID: String, framework: String, banners: URL, picked: String?,
+                                                       fm: FileManager = .default,
+                                                       ensureCached: ((String, URL) -> URL?)? = nil) -> String? {
+        let existing = [picked, BannerCache.cached(titleID, in: banners, fm: fm)?.path].compactMap { $0 }.first { !$0.isEmpty && fm.fileExists(atPath: $0) }
+        let source = existing ?? ensureCached?(titleID, banners)?.path
         for ext in ["png", "jpg", "jpeg", "heic", "webp"] { try? fm.removeItem(atPath: framework + "/banner." + ext) }
-        guard let source else { return nil }
+        guard let source, !source.isEmpty, fm.fileExists(atPath: source) else { return nil }
         let ext = (source as NSString).pathExtension.lowercased()
         let dest = framework + "/banner." + (["png", "jpg", "jpeg", "heic", "webp"].contains(ext) ? ext : "jpg")
-        return (try? fm.copyItem(atPath: source, toPath: dest)) != nil ? source : nil
+        guard (try? fm.copyItem(atPath: source, toPath: dest)) != nil else { return nil }
+        _ = BannerCache.ensureFallbackSquareIcon(inFramework: framework, fromBanner: dest, fm: fm)
+        return source
     }
 
     /// devicectl's recursive listing of the game's folder in the app's container, written as JSON to `json`.
@@ -312,6 +316,8 @@ package struct ShellInstaller {
     package var runner: ProcessRunner = SystemProcessRunner()
     /// Asked once, only when something must be copied, with the size and the connection. The terminal answers `.copy`.
     package var decideCopy: (ShellCopyPlan) -> ShellCopyDecision = { _ in .copy }
+    /// Physical USB link speed lookup for a device UDID (bps); defaults to live IOKit registry inspection.
+    package var usbSpeedLookup: @Sendable (String) -> Int64? = { USBLinkSpeed.linkSpeedBps(forUDID: $0) }
     /// While waiting for a cable: told true when the wait starts and false when it ends, and asked between polls whether the
     /// player cancelled.
     package var waiting: (Bool) -> Void = { _ in }
@@ -320,8 +326,10 @@ package struct ShellInstaller {
     package var copyProgress: (Int64, Int64) -> Void = { _, _ in }
     /// Seconds between two looks at `devicectl list devices` while waiting for a cable.
     package var pollInterval: TimeInterval = 4
-    /// Where the eShop banners are cached (ArtworkStore), read only: the game's goes into its framework for the shell's library.
+    /// Where the eShop banners are cached (ArtworkStore): the game's goes into its framework for the shell's library.
     package var banners: URL = BannerCache.directory
+    /// On-demand single-banner backfill when `pickedArtwork` and the local cache both lack the game's banner.
+    package var ensureBanner: (String, URL) -> URL? = { BannerCache.ensureCachedBanner(titleID: $0, banners: $1) }
     /// A picture the player chose for the game in the library, which wins over the cached banner (nil: none).
     package var pickedArtwork: String? = nil
     /// The size of one part of a file sent in parts, and the largest file sent whole to an app that may not join parts
@@ -329,6 +337,7 @@ package struct ShellInstaller {
     package var partSize: Int64 = ShellDataParts.partSize
     package var singleCopyLimit: Int64 = ShellDataParts.singleCopyLimit()
     package var signingIdentity: (String, ProcessRunner) -> String? = ShellHotInstall.defaultSigningIdentity
+    package var hotSigningIdentity: ((ShellHotInstall.HostBeacon, String, ProcessRunner) -> String?)? = nil
     package var codesignPath = "/usr/bin/codesign"
     /// Enabled by default; set `NX_DISABLE_HOT_INSTALL=1` to force full `xcodebuild` reinstalls.
     package var allowHotInstall = ProcessInfo.processInfo.environment["NX_DISABLE_HOT_INSTALL"] != "1"
@@ -358,10 +367,14 @@ package struct ShellInstaller {
         package var failure: BuildFailureKind? = nil
         /// Signed without the Increased Memory Limit, because the team's profile cannot carry it yet.
         package var noMemoryCapability = false
+        /// Per-game `.img` transfer dispositions produced by `installBatch` / `installBatchData`.
+        package var batchGameResults: [BatchGameResult] = []
+        /// True when full app install replaced an outdated shared shell detected on the device.
+        package var shellUpdated = false
 
-        package init(ok: Bool, message: String, step: BuildFailureClassifier.InstallStep? = nil, appPath: String = "", bundleID: String = "", copied: Int = 0, copySkipped: Bool = false, failure: BuildFailureKind? = nil, noMemoryCapability: Bool = false) {
+        package init(ok: Bool, message: String, step: BuildFailureClassifier.InstallStep? = nil, appPath: String = "", bundleID: String = "", copied: Int = 0, copySkipped: Bool = false, failure: BuildFailureKind? = nil, noMemoryCapability: Bool = false, shellUpdated: Bool = false) {
             self.ok = ok; self.message = message; self.step = step; self.appPath = appPath; self.bundleID = bundleID; self.copied = copied
-            self.copySkipped = copySkipped; self.failure = failure; self.noMemoryCapability = noMemoryCapability
+            self.copySkipped = copySkipped; self.failure = failure; self.noMemoryCapability = noMemoryCapability; self.shellUpdated = shellUpdated
         }
     }
 
@@ -427,12 +440,19 @@ package struct ShellInstaller {
     }
 
     /// Steps 3 to 6: prepare the shared app's library and project, sign it, and install the app bundle on the device.
-    func signAndInstallApp(framework: String, titleID: String, name: String) -> (outcome: Outcome, notes: [String]) {
+    func signAndInstallApp(framework: String, titleID: String, name: String,
+                           allowHotRetry: Bool = true, priorShellOutdated: Bool = false) -> (outcome: Outcome, notes: [String]) {
         guard FileManager.default.fileExists(atPath: framework) else {
             return (missingFramework(framework, name: name), [])
         }
-        if let hot = tryHotInstall(games: [HotGame(framework: framework, titleID: titleID, name: name, pickedArtwork: pickedArtwork)]) {
-            return hot
+        var shellOutdated = priorShellOutdated
+        if allowHotRetry {
+            switch attemptHotInstall(games: [HotGame(framework: framework, titleID: titleID, name: name, pickedArtwork: pickedArtwork)]) {
+            case .completed(let outcome, let notes):
+                return (outcome, notes)
+            case .fallback(let outdated):
+                shellOutdated = shellOutdated || outdated
+            }
         }
         // A device this Mac never paired is found out now, not after the signing: nothing is built for it
         if let refused = pairingRefusal() { return (refused, []) }
@@ -473,6 +493,10 @@ package struct ShellInstaller {
             }
         }
         if built.status != 0 {
+            if let devModeLine = BuildFailureClassifier.developerModeLine(in: built.output, deviceID: device) {
+                end(Self.signStageID, signName, ok: false, detail: devModeLine)
+                return (Outcome(ok: false, message: fmt("dev.signFailed", devModeLine), step: .sign, failure: .developerMode), [])
+            }
             if BuildFailureClassifier.appIDLimitReached(built.output) {
                 let line = built.output.split(whereSeparator: \.isNewline)
                     .map(String.init)
@@ -512,16 +536,23 @@ package struct ShellInstaller {
         let installed = run(ShellInstall.installCommand(xcrun: xcrun, device: device, app: app), env: nil, label: installName,
                             stageID: Self.installStageID, step: BuildProgress.installStep)
         if installed.status != 0 {
-            let why = installed.lastError ?? fmt("msg.exitCode", installed.status)
+            let devModeLine = BuildFailureClassifier.developerModeLine(in: installed.output, deviceID: device)
+            let why = devModeLine ?? installed.lastError ?? fmt("msg.exitCode", installed.status)
             end(Self.installStageID, installName, ok: false, detail: why)
-            return (Outcome(ok: false, message: fmt("dev.installFailed", why), step: .install), [])
+            return (Outcome(ok: false, message: fmt("dev.installFailed", why), step: .install,
+                            failure: devModeLine == nil ? nil : .developerMode), [])
         }
-        ShellLibrary.recordInstalled(root: root)
+        ShellLibrary.recordInstalled(root: root, device: device)
         end(Self.installStageID, installName, ok: true)
 
         var outcome = Outcome(ok: true, message: fmt("dev.installed", deviceName), appPath: app, bundleID: bundleID)
         outcome.noMemoryCapability = noMemoryCapability
-        return (outcome, prepared.notes)
+        outcome.shellUpdated = shellOutdated
+        var notes = prepared.notes
+        if shellOutdated {
+            notes.append(fmt("shell.updatedShell", deviceName))
+        }
+        return (outcome, notes)
     }
 
     /// Step 7 on its own, for a Retry after a copy that failed midway: the listing, the diff and the copy, nothing else. The app
@@ -566,12 +597,11 @@ package struct ShellInstaller {
             let srcPath = origins[srcPrimary] ?? (archive + "/" + srcPrimary)
             for key in local.keys where !key.contains("/") && !key.contains("\\") {
                 let lower = key.lowercased()
-                if lower.hasSuffix(".img") && !lower.contains(".nxpart") {
-                    local.removeValue(forKey: key); origins.removeValue(forKey: key)
-                }
+                if lower.hasSuffix(".img") && !lower.contains(".nxpart") { local.removeValue(forKey: key); origins.removeValue(forKey: key) }
             }
-            local["romfs.img"] = primarySize; origins["romfs.img"] = srcPath
-            primaryImage = "romfs.img"
+            if RomFSArchive.isValidPrimaryRomFSImage(atPath: srcPath) {
+                local["romfs.img"] = primarySize; origins["romfs.img"] = srcPath; primaryImage = "romfs.img"
+            } else { primaryImage = nil }
         } else { primaryImage = nil }
         let receipt = "shellCopiedRomFS/\(device)/\(bundleID)/\(titleID)", partsReceipt = receipt + "/parts"
         let previous = defaults.string(forKey: receipt)
@@ -640,8 +670,9 @@ package struct ShellInstaller {
             }
         }
         // The size and the connection first: a cable needs the device unlocked, Wi-Fi takes long enough that a cable may be worth it
-        var link = connection()
-        var plan = copyPlan(files: Set(missing.map(\.file)).count, bytes: needed, connection: link)
+        let link = connection()
+        let profile = linkProfile(for: link)
+        var plan = copyPlan(files: Set(missing.map(\.file)).count, bytes: needed, connection: link, linkProfile: profile)
         if let identity, let previous, identity != previous {
             let note = t("shell.dataChanged")
             plan.versionNote = note
@@ -652,15 +683,7 @@ package struct ShellInstaller {
         if parts > 0 { log(fmt("shell.dataParts", parts) + "\n") }
         var decision = decideCopy(plan)
         if decision == .waitForCable {
-            log(fmt("shell.copyWaiting", deviceName) + "\n")
-            waiting(true)
-            while !waitCancelled() {
-                Thread.sleep(forTimeInterval: pollInterval)
-                link = connection()
-                if link == .wired { break }
-            }
-            waiting(false)
-            decision = link == .wired && !waitCancelled() ? .copy : .skip
+            decision = waitForCable(initialProfile: profile)
         }
         guard decision == .copy else {
             outcome.copySkipped = true
@@ -737,21 +760,6 @@ package struct ShellInstaller {
         copyProgress(needed, needed)
         end(Self.copyStageID, copyName, ok: true)
         return outcome
-    }
-
-    func copyPlan(files: Int, bytes: Int64, connection: ShellInstall.Connection) -> ShellCopyPlan {
-        let connectionText: String
-        switch connection {
-        case .network:
-            let e = ShellInstall.wifiEstimate(bytes: bytes)
-            let size = ShellInstall.sizeText(bytes)
-            connectionText = e.high == 1 ? fmt("shell.copyWifiMinute", size)
-                : e.low == e.high ? fmt("shell.copyWifiOne", size, e.low) : fmt("shell.copyWifi", size, e.low, e.high)
-        case .notConnected, .notPaired: connectionText = fmt("shell.copyNotConnected", deviceName)
-        case .wired, .other: connectionText = fmt("shell.copyWired", deviceName)
-        }
-        return ShellCopyPlan(files: files, bytes: bytes, connection: connection, deviceName: deviceName,
-                             sizeText: fmt("shell.copySize", ShellInstall.sizeText(bytes), files), connectionText: connectionText)
     }
 
     func begin(_ id: Int, _ name: String) { stage(ShellStage(id: id, name: name, state: .running)) }

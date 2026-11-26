@@ -37,8 +37,9 @@ import NXModel
         // not the install's derived data: the signed app of an install, a reinstall and a re-sign stays where it is
         XCTAssertNotEqual(ShellInstall.exportDerivedData(root: root), ShellInstall.derivedData(root: root))
         let build = ShellInstall.exportBuildCommand(xcrun: "/x", root: root, bundleID: "org.nxnative.shell")
-        XCTAssertEqual(build, ["/x", "xcodebuild", "-project", root + "/project/DmShell.xcodeproj", "-scheme", "DmShell", "-configuration", "Release",
-                               "-destination", "generic/platform=iOS", "-derivedDataPath", root + "/export/derived-data",
+        XCTAssertEqual(build, ["/x", "xcodebuild", "-project", root + "/project/DmShell.xcodeproj", "-target", "DmShell", "-configuration", "Release", "-sdk", "iphoneos",
+                               "SYMROOT=" + root + "/export/derived-data/Build/Products",
+                               "OBJROOT=" + root + "/export/derived-data/Build/Intermediates.noindex",
                                "PRODUCT_BUNDLE_IDENTIFIER=org.nxnative.shell", "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
                                "CODE_SIGN_IDENTITY=", "build"])
         // no team, no device, no provisioning
@@ -72,7 +73,8 @@ import NXModel
             if os.path.exists('\(state)/xcode-fails'):
                 print('error: Build input file cannot be found: DmShell.m', flush=True)
                 sys.exit(65)
-            app = val('-derivedDataPath') + '/Build/Products/Release-iphoneos/DmShell.app'
+            symroot = next((v.split('=', 1)[1] for v in a if v.startswith('SYMROOT=')), None)
+            app = (symroot or val('-derivedDataPath') + '/Build/Products') + '/Release-iphoneos/DmShell.app'
             os.makedirs(app + '/Frameworks/DmGame\(titleID).framework', exist_ok=True)
             if not os.path.exists(app + '/DmShell'):
                 open(app + '/DmShell', 'w').write('not a real executable')
@@ -182,7 +184,7 @@ import NXModel
         XCTAssertTrue(names.allSatisfy { $0.hasPrefix("Payload/") && !$0.contains("__MACOSX") }, names.joined(separator: "\n"))
 
         let xcodebuild = try XCTUnwrap(calls.first { $0.hasPrefix("xcodebuild") })
-        XCTAssertTrue(xcodebuild.contains("CODE_SIGNING_ALLOWED=NO") && xcodebuild.contains("-destination generic/platform=iOS"), xcodebuild)
+        XCTAssertTrue(xcodebuild.contains("CODE_SIGNING_ALLOWED=NO") && xcodebuild.contains("-target DmShell") && xcodebuild.contains("-sdk iphoneos"), xcodebuild)
         XCTAssertFalse(xcodebuild.contains("DEVELOPMENT_TEAM") || xcodebuild.contains("-allowProvisioningUpdates"), xcodebuild)
         XCTAssertFalse(calls.contains { $0.hasPrefix("devicectl") }, "no device is asked")
         XCTAssertFalse(fm.fileExists(atPath: ShellInstall.derivedData(root: f.root)), "the install's derived data stays untouched")
@@ -518,7 +520,7 @@ import NXModel
 
     private func makeArchive() throws -> String {
         let archive = path("out/games", titleID)
-        try write(archive + "/romfs.img", "0123456789")
+        try write(archive + "/romfs.img", "DMROMFS189")
         try write(archive + "/aoc/1.img", "abcd")
         return archive
     }
@@ -809,7 +811,7 @@ import NXModel
         var progress: [(Int64, Int64)] = []
         try DriveCopy.copy(archive: archive, files: local, to: destination) { progress.append(($0, $1)) }
         XCTAssertEqual(progress.last?.1, 10)
-        XCTAssertEqual(try String(contentsOfFile: destination + "/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: destination + "/romfs.img"), "DMROMFS189")
         XCTAssertEqual(try String(contentsOfFile: destination + "/" + cache), "prepared shaders")
         XCTAssertEqual(try String(contentsOfFile: destination + "/save/progress.sav"), "player save")
     }
@@ -823,7 +825,7 @@ import NXModel
         var seen: [(Int64, Int64)] = []
         try DriveCopy.copy(archive: archive, files: ShellInstall.localFiles(in: archive), to: destination, chunk: 3) { seen.append(($0, $1)) }
         // what the shell scans for: <folder>/<title ID>/romfs.img of the size the image has, and the aoc images beside it
-        XCTAssertEqual(try String(contentsOfFile: destination + "/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: destination + "/romfs.img"), "DMROMFS189")
         XCTAssertEqual(try String(contentsOfFile: destination + "/aoc/1.img"), "abcd")
         XCTAssertEqual(ShellInstall.localFiles(in: destination), ShellInstall.localFiles(in: archive))
         XCTAssertFalse(fm.fileExists(atPath: destination + "/.packstamp"))
@@ -836,7 +838,7 @@ import NXModel
         var second: [(Int64, Int64)] = []
         try DriveCopy.copy(archive: archive, files: ShellInstall.localFiles(in: archive), to: destination) { second.append(($0, $1)) }
         XCTAssertEqual(second.last?.1, 10, "only romfs.img was short")
-        XCTAssertEqual(try String(contentsOfFile: destination + "/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: destination + "/romfs.img"), "DMROMFS189")
     }
 
     func testTheDriveCopyStopsWhenCancelledAndLeavesNoCutOffImage() throws {
@@ -903,7 +905,7 @@ import NXModel
         model.copyToDrive()
         wait(for: [copied], timeout: 30)
         token.cancel()
-        XCTAssertEqual(try String(contentsOfFile: folder + "/" + titleID + "/romfs.img"), "0123456789")
+        XCTAssertEqual(try String(contentsOfFile: folder + "/" + titleID + "/romfs.img"), "DMROMFS189")
         XCTAssertFalse(model.running)
         // a FAT32 drive keeps the button inert
         model.drive = DriveState(volume: DriveCopy.Volume(freeBytes: 1 << 40, fileSystem: "msdos", readOnly: false), needed: 5_000_000_000,
@@ -912,7 +914,7 @@ import NXModel
     }
 
     func testEveryLanguageHasTheExportTexts() {
-        let keys = ["shell.exportBuildStage", "shell.exportDone", "shell.exportFailed", "shell.exportPackStage", "shell.modeTitle", "shell.modeInstall",
+        let keys = ["shell.exportBuildStage", "shell.exportDone", "shell.exportFailed", "shell.exportPackStage", "shell.modeInstall",
                     "shell.modeExport", "shell.step1Title", "shell.step1Sub", "shell.step1Button", "shell.step1Done", "shell.showInFinder", "shell.step2Title",
                     "shell.step2Sub", "shell.step3Title", "shell.step3Sub", "shell.whereDevice", "shell.whereDrive", "shell.sendButton", "shell.sendStage",
                     "shell.sendProgress", "shell.sendDone", "shell.sendNoApp", "shell.sendSeveral", "shell.sendRefused", "shell.sendFinder",
@@ -969,7 +971,7 @@ import NXModel
         XCTAssertFalse(model.installsDirectly)
         try write(f.repo + "/dm/tools/nx_extract/Program.cs", "")
         for tool in RepoLayout.requiredTools.filter({ $0 != RepoLayout.buildScript }) { try write(f.repo + "/" + tool, "") }
-        try write(f.repo + "/dm/tools/romfs_image.py", "import sys\nopen(sys.argv[3], 'wb').write(b'image')\n")
+        try write(f.repo + "/dm/tools/romfs_image.py", "import sys\nopen(sys.argv[3], 'wb').write(b'DMROMFS1-image')\n")
         try write(f.repo + "/scripts/build_ipa_from_nsp.py", """
         import sys, json, pathlib
         pathlib.Path('\(state)/build-env.txt').write_text(pathlib.Path(sys.argv[sys.argv.index('--env-file') + 1]).read_text())
@@ -1075,6 +1077,89 @@ import NXModel
         XCTAssertFalse(model.exportsOneGame)
         XCTAssertEqual(OneGameIPA.arguments(ipa: "/O/0100.ipa"), ["--platform", "ios", "--romfs", "bundle", "-o", "/O/0100.ipa"])
         XCTAssertEqual(OneGameIPA.path(folder: "/O", titleID: "0100"), "/O/0100.ipa")
+    }
+
+    @MainActor func testExportGameFrameworkWritesStandaloneFrameworkWithoutBuildingShellIPA() throws {
+        let f = try makeFixture()
+        testDefaults.set(f.root, forKey: "shellRoot")
+        testDefaults.removeObject(forKey: DeviceStore.frameworkKey)
+        let stores = LauncherStores(xcrun: f.xcrun, defaults: testDefaults); let model = stores.build
+        XCTAssertFalse(stores.deviceStore.exportFramework, "framework export stays off by default")
+
+        stores.deviceStore.exportOneGame = true
+        stores.deviceStore.exportFramework = true
+        XCTAssertFalse(stores.deviceStore.exportOneGame, "exportFramework clears exportOneGame")
+        XCTAssertTrue(stores.deviceStore.exportFramework)
+        stores.deviceStore.exportOneGame = true
+        XCTAssertFalse(stores.deviceStore.exportFramework, "exportOneGame clears exportFramework")
+        stores.deviceStore.exportFramework = true
+
+        stores.repo.path = f.repo
+        model.target = "ios"
+        model.outDir = path("out")
+        stores.dependencies.pythonPath = "/usr/bin/python3"
+        stores.dependencies.dotnetPath = "/usr/bin/true"
+        stores.dependencies.checked = true
+        stores.dependencies.deps = [Dep(id: "test", name: "test", hint: "", present: true, installCmd: [])]
+        stores.deviceStore.installDevice = ""
+        stores.deviceStore.signingTeam = ""
+        stores.deviceStore.exportIPA = true
+        XCTAssertTrue(model.exportsFramework)
+        XCTAssertFalse(model.exportsOneGame)
+
+        try write(f.repo + "/dm/tools/nx_extract/Program.cs", "")
+        for tool in RepoLayout.requiredTools.filter({ $0 != RepoLayout.buildScript }) { try write(f.repo + "/" + tool, "") }
+        try write(f.repo + "/scripts/build_ipa_from_nsp.py", """
+        # '--work-dir'
+        import sys, json, pathlib, plistlib
+        args = sys.argv[1:]
+        open('\(state)/script.txt', 'w').write(' '.join(args))
+        sf = pathlib.Path(args[args.index('--shell-framework') + 1])
+        fw = sf / 'DmGame\(titleID).framework'
+        fw.mkdir(parents=True, exist_ok=True)
+        (fw / 'DmGame\(titleID)').write_bytes(b'macho')
+        with open(fw / 'Info.plist', 'wb') as pf:
+            plistlib.dump({'CFBundleExecutable': 'DmGame\(titleID)', 'DMTitleID': '\(titleID)'}, pf)
+        print(json.dumps(dict(ev='stage', k=1, n=1, name='framework')), flush=True)
+        print(json.dumps(dict(ev='stage_end', k=1, name='framework', ok=True, summary='', elapsed=1)), flush=True)
+        """)
+        let base = temporary.appendingPathComponent("Test [\(titleID)].nsp"), keys = temporary.appendingPathComponent("prod.keys")
+        try Data([0]).write(to: base); try Data().write(to: keys)
+        model.slots[0].paths = [base.path]; model.slots[3].paths = [keys.path]
+
+        let finished = expectation(description: "FrameworkExported")
+        let token = model.$done.filter { $0 }.prefix(1).sink { _ in finished.fulfill() }
+        model.startBuild()
+        wait(for: [finished], timeout: 30)
+        withExtendedLifetime(token) {}
+
+        let script = try String(contentsOfFile: state + "/script.txt")
+        XCTAssertTrue(script.contains("--shell-framework "), script)
+        let dest = path("out", "DmGame\(titleID).framework")
+        XCTAssertEqual(model.exportedIPAPath, dest)
+        XCTAssertEqual(model.doneNote, String(format: model.t("shell.frameworkExportDone"), dest))
+        XCTAssertTrue(fm.fileExists(atPath: dest + "/Info.plist"))
+        XCTAssertTrue(fm.fileExists(atPath: dest + "/DmGame\(titleID)"))
+        XCTAssertFalse(model.running)
+        XCTAssertFalse(fm.fileExists(atPath: ShellLibrary.stateFile(root: f.root)), "the shared app is not touched")
+        XCTAssertTrue(calls.isEmpty, "no xcodebuild for a shared app and no device")
+
+        let libGame = LibraryGame(titleID: titleID, name: "Test", inputs: ["base": [base.path]], outputDirectory: path("out"))
+        let entry = RefreshQueueBuilder.makeEntry(
+            game: libGame,
+            target: BuildTarget.ios,
+            fastRefresh: true,
+            batch: UUID(),
+            stores: stores,
+            libraryFolder: path("out")
+        )
+        XCTAssertFalse(entry.packageAfter)
+        XCTAssertEqual(entry.exportIPA, true)
+        XCTAssertEqual(entry.exportFramework, true)
+
+        let exportedGame = LibraryGame(titleID: titleID, name: "Test", ipaPath: dest)
+        XCTAssertTrue(exportedGame.hasIOSBuild)
+        XCTAssertFalse(exportedGame.isOlderIOSBuild, "standalone .framework export must not be labelled legacy olderIOS")
     }
 
     /// The choice is saved and a build without it still asks for a device and a team.

@@ -13,10 +13,15 @@ struct CloudSavesCard: View {
     var saves: GameCloudSaves?
     /// The global setup and this game's own cloud choice (#864). Without it the card works on the game's env.txt and preferences only, as before.
     var overrides: SaveSettingsStore?
+    var players: PlayerProfileStore? = nil
+    var running: (String) -> Bool = { SaveTransfer.runningOnMac(titleID: $0) }
     var preview: (check: CloudSaveSync.FolderCheck?, last: (state: CloudSaveSync.LogState?, date: Date?)?)?
+    var previewSync: CloudSaveNow.SyncStatus? = nil
     var chooseFolder: (URL?) -> URL? = CloudSavesCard.openPanel
     var home = NSHomeDirectory()
     @EnvironmentObject var loc: Localizer
+    @EnvironmentObject private var pad: PadFocus
+    @StateObject private var syncStore = CloudSaveSyncStore()
     @State private var revision = 0
     @State private var last: (state: CloudSaveSync.LogState?, date: Date?)?? = nil
     @State private var problem: String?
@@ -37,31 +42,73 @@ struct CloudSavesCard: View {
     }
 
     private var store: GameCloudSaves { saves ?? GameCloudSaves(titleID: game.titleID, appPath: game.appPath) }
-    static let attention = Color(red: 1, green: 0.78, blue: 0.24)
+    private var engineManaged: Bool { preview != nil || previewSync != nil || SaveEngines.forApp(game.appPath, titleID: game.titleID).managesSavesInLauncher }
+    private var isMacNativeGames: Bool { SaveEngines.forApp(game.appPath, titleID: game.titleID) is MacNativeGamesSaveEngine }
+    static let attention = DS.Color.statusWarning
 
     var body: some View {
         let _ = revision
         let _ = overrides?.revision
         let setting = shownSetting
         let check = preview?.check ?? setting.folder.map { CloudSaveSync.check(folder: $0, titleID: game.titleID) }
-        VStack(alignment: .leading, spacing: 10) {
-            Text(loc.t("cloud.title")).font(.manrope(15, .semibold)).foregroundStyle(LauncherPalette.secondaryText).padding(.leading, 2)
-            VStack(alignment: .leading, spacing: 0) {
-                folderRow(setting)
-                if let check, let notice = notice(check) {
-                    Divider().opacity(0.25).padding(.leading, 18)
-                    notice
+        let plan = engineManaged ? syncPlan(setting: setting) : nil
+        if engineManaged || isMacNativeGames {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(loc.t("cloud.title")).font(DS.Font.headline).foregroundStyle(DS.Color.textSecondary).padding(.leading, 2)
+                if engineManaged {
+                    VStack(alignment: .leading, spacing: 0) {
+                        folderRow(setting)
+                        if let check, let notice = notice(check) {
+                            Divider().opacity(0.25).padding(.leading, 18)
+                            notice
+                        }
+                        if let plan, (preview == nil || previewSync != nil) {
+                            Divider().opacity(0.25).padding(.leading, 18)
+                            syncRow(plan)
+                        }
+                        Divider().opacity(0.25).padding(.leading, 18)
+                        lastRow
+                    }
+                    .background(LauncherPalette.card, in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(LauncherPalette.cardBorder))
+                    Text(problem ?? loc.t(setting.isOn ? "cloud.applies" : "cloud.offNote")).font(DS.Font.callout)
+                        .foregroundStyle(problem == nil ? .secondary : Self.attention)
+                        .padding(.leading, 2).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(alignment: .leading, spacing: 0) {
+                        noticeRow("icloud.slash", loc.t("mng.cloud.externalNote"), .secondary)
+                    }
+                    .background(LauncherPalette.card, in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(LauncherPalette.cardBorder))
                 }
-                Divider().opacity(0.25).padding(.leading, 18)
-                lastRow
             }
-            .background(LauncherPalette.card, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(LauncherPalette.cardBorder))
-            Text(problem ?? loc.t(setting.isOn ? "cloud.applies" : "cloud.offNote")).font(.manrope(12))
-                .foregroundStyle(problem == nil ? .secondary : Self.attention)
-                .padding(.leading, 2).fixedSize(horizontal: false, vertical: true)
+            .onAppear {
+                guard engineManaged else { return }
+                readLog()
+                inspectSync(plan: plan)
+            }
+            .onChange(of: game.titleID) { _ in
+                syncStore.reset()
+                last = nil
+                readLog()
+                inspectSync(plan: plan)
+            }
+            .onChange(of: revision) { _ in inspectSync(plan: plan) }
+            .onChange(of: overrides?.revision ?? 0) { _ in inspectSync(plan: plan) }
+            .onChange(of: players?.active.id ?? "") { _ in inspectSync(plan: plan) }
+            .onChange(of: syncStore.conflict != nil) { open in pad.scope = open ? "cloudsync" : "launch" }
+            .sheet(item: $syncStore.conflict) { prompt in
+                CloudSyncConflictSheet(
+                    prompt: prompt,
+                    cancel: { syncStore.conflict = nil },
+                    choose: { choice in
+                        syncStore.resolveConflict(choice, prompt: prompt, isRunning: { running(game.titleID) })
+                    }
+                )
+                .environmentObject(loc)
+                .environmentObject(pad)
+            }
         }
-        .onAppear(perform: readLog)
     }
 
     // ---- the folder ----
@@ -71,12 +118,12 @@ struct CloudSavesCard: View {
             Image(systemName: setting.isOn ? "icloud" : "icloud.slash").font(.system(size: 17, weight: .medium))
                 .foregroundStyle(setting.isOn ? LauncherPalette.accent : .secondary).frame(width: 22)
             VStack(alignment: .leading, spacing: 3) {
-                Text(setting.folder.map(Self.name) ?? loc.t("cloud.off")).font(.manrope(14, .medium)).lineLimit(1)
+                Text(setting.folder.map(Self.name) ?? loc.t("cloud.off")).font(DS.Font.body).lineLimit(1)
                 if let folder = setting.folder {
-                    Text(Self.shown(folder, home: home)).font(.manrope(11.5)).foregroundStyle(LauncherPalette.secondaryText).lineLimit(1).truncationMode(.middle)
+                    Text(Self.shown(folder, home: home)).font(DS.Font.callout).foregroundStyle(LauncherPalette.secondaryText).lineLimit(1).truncationMode(.middle)
                         .help(folder)
                 }
-                if let source = sourceText(setting) { Text(source).font(.manrope(11.5)).foregroundStyle(.tertiary) }
+                if let source = sourceText(setting) { Text(source).font(DS.Font.callout).foregroundStyle(.tertiary) }
             }
             Spacer(minLength: 12)
             if setting.isOn {
@@ -129,11 +176,181 @@ struct CloudSavesCard: View {
     private func noticeRow(_ symbol: String, _ text: String, _ tint: Color) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 14) {
             Image(systemName: symbol).font(.system(size: 13, weight: .medium)).foregroundStyle(tint).frame(width: 22)
-            Text(text).font(.manrope(12.5)).foregroundStyle(tint == .secondary ? .secondary : .primary)
+            Text(text).font(DS.Font.callout).foregroundStyle(tint == .secondary ? .secondary : .primary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 18).padding(.vertical, 11)
+    }
+
+    // ---- immediate sync ----
+
+    private func syncPlan(setting: CloudSaveSync.Setting) -> CloudSaveNow.SyncPlan? {
+        guard setting.isOn, let folder = setting.folder, !game.appPath.isEmpty else { return nil }
+        let engine = SaveEngines.forApp(game.appPath, titleID: game.titleID)
+        let mac = SaveTransfer.macSave(titleID: game.titleID, appPath: game.appPath, engine: engine)
+        let effective = SaveLocations.effectiveSave(
+            titleID: game.titleID,
+            appPath: game.appPath,
+            global: overrides?.global ?? SaveGlobalSettings(),
+            game: overrides?.game(game.titleID) ?? SaveGameOverride(),
+            engine: engine
+        )
+        let legacy = effective.source == .libraryFolder ? mac.legacy : nil
+        let isDefault = players?.active.isDefault ?? true
+        let cloudFile = URL(fileURLWithPath: CloudSaveSync.saveFile(folder: folder, titleID: game.titleID))
+        return CloudSaveNow.SyncPlan(
+            titleID: game.titleID,
+            gameName: game.displayName(loc.lang),
+            save: effective.path,
+            legacySave: legacy,
+            cloudFile: cloudFile,
+            isDefaultPlayer: isDefault
+        )
+    }
+
+    private func inspectSync(plan: CloudSaveNow.SyncPlan?) {
+        guard preview == nil, previewSync == nil else { return }
+        guard let plan else {
+            syncStore.reset()
+            return
+        }
+        syncStore.inspect(plan: plan)
+    }
+
+    @ViewBuilder private func syncRow(_ plan: CloudSaveNow.SyncPlan) -> some View {
+        let shownStatus = previewSync ?? syncStore.status
+        let isWorking = syncStore.busy || shownStatus == .checking || shownStatus == .syncing
+        let isConflict: Bool = {
+            if case .conflict = shownStatus { return true }
+            return false
+        }()
+        let canSync = !isWorking && shownStatus != .pendingPullRecovery && shownStatus != .nonDefaultPlayer
+
+        HStack(alignment: .center, spacing: 14) {
+            Circle().fill(syncColor(shownStatus)).frame(width: 8, height: 8).frame(width: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(syncHeadline(shownStatus)).font(DS.Font.body).fixedSize(horizontal: false, vertical: true)
+                if let detail = syncDetail(shownStatus) {
+                    Text(detail).font(DS.Font.callout).foregroundStyle(LauncherPalette.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 12)
+            if isWorking {
+                ProgressView().controlSize(.small)
+            }
+            Button(loc.t(isConflict ? "cloud.resolveConflict" : "cloud.syncNow")) {
+                triggerSync(plan: plan, status: shownStatus)
+            }
+            .buttonStyle(LauncherSecondaryButtonStyle())
+            .disabled(!canSync)
+            .padTarget("cloud.syncNow", scope: "launch", enabled: canSync) {
+                if canSync { triggerSync(plan: plan, status: shownStatus) }
+            }
+        }
+        .padding(.horizontal, 18).padding(.vertical, 12)
+    }
+
+    private func triggerSync(plan: CloudSaveNow.SyncPlan, status: CloudSaveNow.SyncStatus) {
+        if case .conflict(let local, let cloud) = status {
+            if running(game.titleID) {
+                syncStore.status = .failed(.gameRunning)
+                return
+            }
+            syncStore.conflict = CloudSaveSyncStore.ConflictPrompt(plan: plan, local: local, cloud: cloud)
+            return
+        }
+        syncStore.syncNow(plan: plan, isRunning: { running(game.titleID) })
+    }
+
+    private func syncHeadline(_ status: CloudSaveNow.SyncStatus) -> String {
+        if let outcome = syncStore.lastOutcome, previewSync == nil {
+            switch outcome {
+            case .alreadyInStep: return loc.t("cloud.sync.inStep")
+            case .pulled: return loc.t("cloud.sync.pulled")
+            case .pushed: return loc.t("cloud.sync.pushed")
+            }
+        }
+        switch status {
+        case .idle, .checking: return loc.t("cloud.sync.checking")
+        case .syncing: return loc.t("cloud.sync.syncing")
+        case .inStep: return loc.t("cloud.sync.inStep")
+        case .onlyCloudChanged: return loc.t("cloud.sync.pullAvailable")
+        case .onlyLocalChanged: return loc.t("cloud.sync.pushAvailable")
+        case .conflict(_, let cloud): return loc.t(cloud.hash == nil ? "cloudCheck.missing.title" : "cloud.sync.conflict")
+        case .unreadable(_, let failure): return failureMessage(failure)
+        case .pendingPullRecovery: return loc.t("cloud.sync.pendingPull")
+        case .nonDefaultPlayer: return loc.t("cloud.sync.nonDefaultPlayer")
+        case .synced(.alreadyInStep): return loc.t("cloud.sync.inStep")
+        case .synced(.pulled): return loc.t("cloud.sync.pulled")
+        case .synced(.pushed): return loc.t("cloud.sync.pushed")
+        case .failed(let failure): return failureMessage(failure)
+        }
+    }
+
+    private func syncDetail(_ status: CloudSaveNow.SyncStatus) -> String? {
+        if let outcome = syncStore.lastOutcome, previewSync == nil {
+            switch outcome {
+            case .alreadyInStep: return nil
+            case .pulled(let backup):
+                return backup.map { String(format: loc.t("cloud.sync.pulledBackup"), SaveLocationText.shown($0.path)) }
+            case .pushed(let backup):
+                return backup.map { String(format: loc.t("cloud.sync.pushedBackup"), SaveLocationText.shown($0.path)) }
+            }
+        }
+        switch status {
+        case .onlyCloudChanged(_, let cloud):
+            return String(
+                format: loc.t("cloud.sync.cloudDetail"),
+                CloudSaveText.device(cloud.device),
+                CloudSaveText.time(cloud.saved, lang: loc.lang.code, unknown: loc.t("cloudCheck.unknownTime"))
+            )
+        case .onlyLocalChanged(let local, _):
+            return local.saved.map {
+                String(format: loc.t("cloud.sync.localDetail"), CloudSaveText.time($0, lang: loc.lang.code, unknown: loc.t("cloudCheck.unknownTime")))
+            }
+        case .conflict(let local, let cloud):
+            if cloud.hash == nil {
+                return String(format: loc.t("cloudCheck.missing.note"), game.displayName(loc.lang))
+            }
+            return String(
+                format: loc.t("cloud.sync.conflictDetail"),
+                CloudSaveText.device(cloud.device),
+                CloudSaveText.time(cloud.saved, lang: loc.lang.code, unknown: loc.t("cloudCheck.unknownTime")),
+                CloudSaveText.time(local.saved, lang: loc.lang.code, unknown: loc.t("cloudCheck.unknownTime"))
+            )
+        case .inStep(let local, _):
+            return local.saved.map {
+                String(format: loc.t("cloud.sync.localDetail"), CloudSaveText.time($0, lang: loc.lang.code, unknown: loc.t("cloudCheck.unknownTime")))
+            }
+        default:
+            return nil
+        }
+    }
+
+    private func syncColor(_ status: CloudSaveNow.SyncStatus) -> Color {
+        switch status {
+        case .inStep, .synced: return DS.Color.statusSuccess
+        case .onlyCloudChanged, .onlyLocalChanged, .conflict, .pendingPullRecovery, .nonDefaultPlayer: return Self.attention
+        case .unreadable, .failed: return DS.Color.statusError
+        case .idle, .checking, .syncing: return LauncherPalette.ink(0.3)
+        }
+    }
+
+    private func failureMessage(_ failure: CloudSaveNow.SyncFailure) -> String {
+        switch failure {
+        case .gameRunning: return String(format: loc.t("saves.running"), game.displayName(loc.lang))
+        case .pendingPullJournal: return loc.t("cloud.sync.pendingPull")
+        case .nonDefaultPlayer: return loc.t("cloud.sync.nonDefaultPlayer")
+        case .volumeCannotHoldSaves: return loc.t("savesloc.volume")
+        case .cloudUnreachable(let why): return why
+        case .cloudWrongGame: return loc.t("cloud.sync.wrongGame")
+        case .cloudDamaged: return loc.t("cloud.sync.damaged")
+        case .conflict(_, let cloud): return loc.t(cloud.hash == nil ? "cloudCheck.missing.title" : "cloud.sync.conflict")
+        case .changedDuringOperation: return loc.t("cloud.sync.changed")
+        case .packFailed, .unpackFailed, .writeFailed: return loc.t("cloud.sync.writeFailed")
+        }
     }
 
     // ---- the last session ----
@@ -143,9 +360,9 @@ struct CloudSavesCard: View {
         HStack(alignment: .firstTextBaseline, spacing: 14) {
             Circle().fill(color(shown?.state)).frame(width: 8, height: 8).frame(width: 22)
             VStack(alignment: .leading, spacing: 3) {
-                Text(stateText(shown)).font(.manrope(13.5, .medium)).fixedSize(horizontal: false, vertical: true)
+                Text(stateText(shown)).font(DS.Font.body).fixedSize(horizontal: false, vertical: true)
                 if let date = shown?.date {
-                    Text(String(format: loc.t("cloud.lastSession"), when(date))).font(.manrope(11.5)).foregroundStyle(LauncherPalette.secondaryText)
+                    Text(String(format: loc.t("cloud.lastSession"), when(date))).font(DS.Font.callout).foregroundStyle(LauncherPalette.secondaryText)
                 }
             }
             Spacer(minLength: 0)
@@ -161,7 +378,19 @@ struct CloudSavesCard: View {
     /// The game's save backups on this Mac, when there are any.
     private var backupsFolder: URL? {
         guard preview == nil, !game.appPath.isEmpty else { return nil }
-        let save = SaveTransfer.macSave(titleID: game.titleID, appPath: game.appPath).save
+        let save: URL
+        if let overrides {
+            let engine = SaveEngines.forApp(game.appPath, titleID: game.titleID)
+            save = SaveLocations.effectiveSave(
+                titleID: game.titleID,
+                appPath: game.appPath,
+                global: overrides.global,
+                game: overrides.game(game.titleID),
+                engine: engine
+            ).path
+        } else {
+            save = SaveTransfer.macSave(titleID: game.titleID, appPath: game.appPath).save
+        }
         let folder = URL(fileURLWithPath: save.path + "-backups")
         return FileManager.default.fileExists(atPath: folder.path) ? folder : nil
     }
@@ -184,9 +413,9 @@ struct CloudSavesCard: View {
 
     private func color(_ state: CloudSaveSync.LogState?) -> Color {
         switch state {
-        case .inStep, .sent, .broughtIn: return Color(red: 0.25, green: 0.84, blue: 0.47)
+        case .inStep, .sent, .broughtIn: return DS.Color.statusSuccess
         case .waitingToSend, .waitingForChoice, .offline, .off: return Self.attention
-        case .failed: return Color(red: 1, green: 0.42, blue: 0.40)
+        case .failed: return DS.Color.statusError
         case .nothingYet, nil: return LauncherPalette.ink(0.3)
         }
     }

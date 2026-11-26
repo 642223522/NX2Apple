@@ -13,8 +13,30 @@ struct LaunchSetting: Decodable, Identifiable {
     let on, off: String?   // toggle: the values the variable takes
     /// "basic" for a setting shown first (settings.tsv's level column, seedds/nxnative#399); without it, `basicByDefault` decides.
     var level: String? = nil
+    /// A pair of [width, height] sizes for docked and handheld console modes.
+    struct RenderSizePair: Decodable, Equatable {
+        let docked, handheld: [Int]
+        func size(docked isDocked: Bool) -> [Int]? {
+            let s = isDocked ? docked : handheld
+            return s.count == 2 ? s : nil
+        }
+    }
+    /// The 3D views' base size the setting scales, docked and handheld ([width, height]), with optional per-mode cap (render_cap).
+    struct RenderBase: Decodable, Equatable {
+        let docked, handheld: [Int]
+        let cap: RenderSizePair?
+        init(docked: [Int], handheld: [Int], cap: RenderSizePair? = nil) {
+            self.docked = docked
+            self.handheld = handheld
+            self.cap = cap
+        }
+        func size(docked isDocked: Bool) -> [Int]? {
+            let s = isDocked ? docked : handheld
+            return s.count == 2 ? s : nil
+        }
+    }
     /// The 3D views' base size the setting scales, docked and handheld ([width, height]); the render scale's row shows pixels with it.
-    var base: [String: [Int]]? = nil
+    var base: RenderBase? = nil
     /// `<VAR>=<value>` (schema 1, optional): the row is a sub-setting, shown only while the row that sets <VAR> has that value.
     var needs: String? = nil
     /// The game language row's preselected language: the Mac's, when the game has it (forMac sets it and makes it the default).
@@ -51,17 +73,25 @@ struct LaunchSetting: Decodable, Identifiable {
 
     /// The settings a Mac app was packed with; nil for an app packed before they were (see LaunchList for the schema).
     static func read(app: String) -> [LaunchSetting]? {
-        let url = URL(fileURLWithPath: app).appendingPathComponent("Contents/Resources/dm/launcher.json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? Data(contentsOf: listURL(app: app)) else { return nil }
         return LaunchList.parse(data)?.settings
+    }
+
+    /// Where the app keeps its list: `Contents/Resources/dm/launcher.json` for a dm app, `Contents/Resources/nxkit/launcher.json`
+    /// for an app nxkit built (nxkit-abi's launch.rs, the same schema 1).
+    static func listURL(app: String) -> URL {
+        URL(fileURLWithPath: app).appendingPathComponent(NxkitLaunch.isNxkit(app: app) ? "Contents/Resources/nxkit/launcher.json" : "Contents/Resources/dm/launcher.json")
     }
 
     /// The app's settings as the Mac shows them: the Mac-only Display mode added when the list has none (the host reads
     /// DM_FULLSCREEN in front_mac.m; a list from settings.tsv will carry it as a platform:mac row), and the render scale's
-    /// base size from the game's profile in the repository when the list does not carry it (render_base).
+    /// base size from the game's profile in the repository when the list does not carry it (render_base). An nxkit app gets its own
+    /// rows only: Display mode, the game language, macOS Game Mode and the render base are dm's, and nxkit's list has a full screen row.
     static func forMac(app: String, titleID: String, repo: String, labels: (String) -> String,
                        preferred: [String] = Locale.preferredLanguages) -> [LaunchSetting]? {
         guard var list = read(app: app)?.map({ $0.localized(labels) }) else { return nil }
+        // nxkit's host reads none of the DM_* variables and reads the saved choices of its own rows itself
+        if NxkitLaunch.isNxkit(app: app) { return list }
         if !list.contains(where: { $0.env == "DM_FULLSCREEN" }) {
             let display = LaunchSetting(env: "DM_FULLSCREEN", kind: "choice", label: labels("launch.display"), note: "", def: "",
                                         section: "Game", options: [["", labels("launch.display.window")], ["1", labels("launch.display.fullscreen")]],
@@ -138,19 +168,27 @@ struct LaunchSetting: Decodable, Identifiable {
         return s
     }
 
-    /// render_base in the game's profile ("1600x900 1280x720": docked, then handheld).
-    static func renderBase(titleID: String, repo: String) -> [String: [Int]]? {
+    /// render_base (and optional render_cap) in the game's profile ("1600x900 1280x720": docked, then handheld).
+    static func renderBase(titleID: String, repo: String) -> RenderBase? {
+        func parsePair(_ key: String, in lines: [Substring]) -> [[Int]]? {
+            guard let line = lines.first(where: { $0.hasPrefix(key + "\t") }) else { return nil }
+            let sizes = line.dropFirst(key.count + 1).split(separator: " ").map { $0.split(separator: "x").compactMap { Int($0) } }
+            return sizes.count == 2 && sizes.allSatisfy({ $0.count == 2 }) ? sizes : nil
+        }
         let path = EngineLayout.root(repo) + "/dm/games/" + titleID + "/game.tsv"
-        guard !repo.isEmpty, let text = try? String(contentsOfFile: path, encoding: .utf8),
-              let line = text.split(separator: "\n").first(where: { $0.hasPrefix("render_base\t") }) else { return nil }
-        let sizes = line.dropFirst("render_base\t".count).split(separator: " ").map { $0.split(separator: "x").compactMap { Int($0) } }
-        guard sizes.count == 2, sizes.allSatisfy({ $0.count == 2 }) else { return nil }
-        return ["docked": sizes[0], "handheld": sizes[1]]
+        guard !repo.isEmpty, let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        let lines = text.split(separator: "\n")
+        guard let sizes = parsePair("render_base", in: lines) else { return nil }
+        let cap = parsePair("render_cap", in: lines).map { RenderSizePair(docked: $0[0], handheld: $0[1]) }
+        return RenderBase(docked: sizes[0], handheld: sizes[1], cap: cap)
     }
 
-    /// The render scale as pixels: the base size of the console mode chosen (DM_OPMODE: 1 docked, 0 handheld) times the scale.
+    /// The render scale as pixels: the base size of the console mode chosen (DM_OPMODE: 1 docked, 0 handheld) times the scale, clamped to optional cap.
     func pixels(scale: Double, docked: Bool) -> String? {
-        guard let size = base?[docked ? "docked" : "handheld"], size.count == 2 else { return nil }
-        return "\(Int((Double(size[0]) * scale).rounded()))×\(Int((Double(size[1]) * scale).rounded()))"
+        guard let b = base, let size = b.size(docked: docked) else { return nil }
+        var w = Int((Double(size[0]) * scale).rounded())
+        var h = Int((Double(size[1]) * scale).rounded())
+        if let c = b.cap?.size(docked: docked), w > c[0] || h > c[1] { w = c[0]; h = c[1] }
+        return "\(w)×\(h)"
     }
 }

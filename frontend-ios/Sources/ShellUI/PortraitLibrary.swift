@@ -39,6 +39,9 @@ struct PortraitLibrary: View, Equatable {
     let openSettings: () -> Void
     let openControllers: () -> Void
     let openShellSettings: () -> Void
+    var openHomeScreen: ((String) -> Void)? = nil
+    var openCoverPicker: ((String) -> Void)? = nil
+    var resetCover: ((String) -> Void)? = nil
     @Binding var position: ScrollPosition
     @Namespace private var actionGlassNamespace
     @Namespace private var poseNamespace
@@ -368,6 +371,21 @@ struct PortraitLibrary: View, Equatable {
                 Button(ShellStrings.text("Game settings"), systemImage: "slider.horizontal.3") {
                     select(detail.id); openSettings()
                 }
+                if let openHomeScreen {
+                    Button(ShellStrings.text("Add to Home Screen…"), systemImage: "plus.square") {
+                        openHomeScreen(detail.id)
+                    }
+                }
+                if let openCoverPicker {
+                    Button(ShellStrings.text("Change Cover…"), systemImage: "photo.on.rectangle.angled") {
+                        openCoverPicker(detail.id)
+                    }
+                }
+                if let resetCover, detail.game.hasCustomCover {
+                    Button(ShellStrings.text("Reset Cover"), systemImage: "arrow.uturn.backward") {
+                        resetCover(detail.id)
+                    }
+                }
             }
         }
 
@@ -467,7 +485,7 @@ struct HeroView<Accessory: View>: View {
         VStack(alignment: .leading, spacing: 12) {
             HeroText(status: game.state, title: game.title,
                      explanation: game.state == .playable ? "" : game.state.explanation,
-                     titleSize: max(36, titleSize), hintLines: short ? 1 : 2,
+                     titleSize: titleSize, hintLines: short ? 1 : 2,
                      recentlyPlayed: game.recentlyPlayed ?? "")
                 .modifier(ShellSelectionTransition(value: game.id))
                 .matchedGeometryEffect(id: "hero.details", in: poseNamespace, properties: .position)

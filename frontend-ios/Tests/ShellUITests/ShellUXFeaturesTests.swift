@@ -16,9 +16,7 @@ import Testing
     }
 
     @Test func padMergePersistsInShellSettingsStoreAndProducesDMPadMerge() {
-        let suite = "shellui.padmerge.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make("shellui-padmerge")
 
         let store = ShellSettingsStore(defaults: defaults)
         #expect(!store.padMerge)
@@ -35,9 +33,7 @@ import Testing
     }
 
     @Test func audioMixPersistsInShellSettingsStoreAndProducesDMAudioMix() {
-        let suite = "shellui.audiomix.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { UserDefaults().removePersistentDomain(forName: suite) }
+        let defaults = TestDefaults.make("shellui-audiomix")
 
         let store = ShellSettingsStore(defaults: defaults)
         #expect(!store.audioMix)
@@ -54,6 +50,30 @@ import Testing
         #expect(!store.audioMix)
         #expect(store.gameDefaults["DM_AUDIO_MIX"] == nil)
         #expect(defaults.object(forKey: ShellSettingsStore.audioMixKey) == nil)
+    }
+
+    @Test
+    func showFPSPersistsInShellSettingsStoreAndProducesDMShowFPS() {
+        let defaults = TestDefaults.make("shellui-ux")
+
+        let store = ShellSettingsStore(defaults: defaults)
+        #expect(store.showFPS == nil)
+        #expect(store.gameDefaults["DM_SHOW_FPS"] == nil)
+
+        store.storeShowFPS(true)
+        #expect(store.showFPS == true)
+        #expect(store.gameDefaults["DM_SHOW_FPS"] == "1")
+        #expect(ShellSettingsRows.showFPSRow(store).value == "1")
+        #expect(defaults.object(forKey: ShellSettingsStore.showFPSKey) as? Bool == true)
+
+        ShellSettingsRows.apply(ShellSettingsRows.showFPS, value: "0", to: store)
+        #expect(store.showFPS == false)
+        #expect(store.gameDefaults["DM_SHOW_FPS"] == "0")
+        #expect(defaults.object(forKey: ShellSettingsStore.showFPSKey) as? Bool == false)
+
+        let row = ShellSettingsRows.showFPSRow(store)
+        #expect(row.id == ShellSettingsRows.showFPS)
+        #expect(row.value == "0")
     }
 
     @Test func cloudConflictAndRestoreBackupLayersIsolateControllerFocus() {
@@ -74,5 +94,38 @@ import Testing
         _ = (hours, soon, expired)
         #expect(SigningWarning.expiringHours(24) != SigningWarning.expiringSoon)
         #expect(SigningWarning.expiringSoon != SigningWarning.expired)
+    }
+
+    @Test func emptyLibraryViewWiresOptionalOpenSettingsCallback() {
+        var opened = false
+        let plain = EmptyLibraryView()
+        #expect(plain.onOpenSettings == nil)
+        let guided = EmptyLibraryView(onOpenSettings: { opened = true })
+        guided.onOpenSettings?()
+        #expect(opened)
+    }
+
+    @Test @MainActor func toolbarFocusBufferOwnerPreventsStaleDisappearFromClearingLiveTarget() {
+        let buffer = FocusTargetBuffer()
+        let outgoingOwner = UUID()
+        let liveOwner = UUID()
+        var liveActivated = false
+        let staleFrame = CGRect(x: 16, y: 16, width: 44, height: 44)
+        let liveFrame = CGRect(x: 20, y: 20, width: 44, height: 44)
+
+        buffer.registerToolbar(FocusTarget(id: "help.done", frame: staleFrame, activate: {}), owner: outgoingOwner)
+        buffer.registerToolbar(FocusTarget(id: "help.done", frame: liveFrame, activate: { liveActivated = true }), owner: liveOwner)
+        // Outgoing transition view disappears after incoming view has already registered the same key.
+        buffer.unregisterToolbar(id: "help.done", owner: outgoingOwner)
+
+        let active = buffer.active(prefix: "help.", toolbarIDs: ["help.done"])
+        #expect(active.count == 1)
+        #expect(active.first?.frame == liveFrame)
+        active.first?.activate()
+        #expect(liveActivated)
+
+        // Live owner disappearing clears the slot cleanly.
+        buffer.unregisterToolbar(id: "help.done", owner: liveOwner)
+        #expect(buffer.active(prefix: "help.", toolbarIDs: ["help.done"]).isEmpty)
     }
 }

@@ -4,6 +4,7 @@ BuildFolder (FreeSpace), GameDeletion, DriveCopy, Diagnostics, and the 3-page UI
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import struct
 import sys
@@ -319,6 +320,31 @@ class SharedShellParityTests(unittest.TestCase):
                 bundle_dir = Path(real_bundle)
                 tpl = bundle_dir / 'shell_template' / 'DmShell.app'
                 self.assertTrue((tpl / 'DmShell').is_file(), f'packaged DmShell missing at {tpl}')
+                qtsvg_bindings = [
+                    p for p in bundle_dir.rglob('*')
+                    if p.is_file()
+                    and p.parent.name == 'PySide6'
+                    and (p.name == 'QtSvg.pyd' or p.name.startswith('QtSvg.'))
+                    and p.stat().st_size > 0
+                ]
+                self.assertTrue(
+                    qtsvg_bindings,
+                    f'packaged PySide6.QtSvg binding missing or empty under {bundle_dir}',
+                )
+                qtsvg_native = [
+                    p for p in bundle_dir.rglob('*')
+                    if p.is_file()
+                    and (
+                        p.name.lower() == 'qt6svg.dll'
+                        or p.name.startswith('libQt6Svg.')
+                        or p.name == 'QtSvg'
+                    )
+                    and p.stat().st_size > 0
+                ]
+                self.assertTrue(
+                    qtsvg_native,
+                    f'packaged Qt6Svg native library missing or empty under {bundle_dir}',
+                )
             else:
                 bundle_dir = root / 'dist' / 'NX2Apple' / '_internal'
                 tpl = bundle_dir / 'shell_template' / 'DmShell.app'
@@ -432,11 +458,15 @@ class SharedShellParityTests(unittest.TestCase):
 
             def checked_se_run(cmd, *a, **kw):
                 cmd_list = [str(c) for c in cmd]
-                if any(c.endswith('make_ext_font.py') for c in cmd_list):
+                if any('make_shared_fonts' in c for c in cmd_list):
                     ext_font_calls.append(cmd_list)
-                    if len(cmd_list) < 4 or Path(cmd_list[3]) != letter_font:
-                        return subprocess.CompletedProcess(cmd_list, 1, '', f'bad letter font: {cmd_list}')
-                    Path(cmd_list[2]).write_bytes(b'EXT_TTF_BYTES')
+                    if len(cmd_list) < 7 or Path(cmd_list[5]) != std_font or Path(cmd_list[6]) != letter_font:
+                        return subprocess.CompletedProcess(cmd_list, 1, '', f'bad font args: {cmd_list}')
+                    out_dir = Path(cmd_list[4])
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    for fname in ('standard.ttf', 'chinese_simplified.ttf', 'chinese_simplified_ext.ttf',
+                                  'chinese_traditional.ttf', 'korean.ttf', 'nintendo_ext.ttf'):
+                        (out_dir / fname).write_bytes(b'FONT_TTF_BYTES')
                     return subprocess.CompletedProcess(cmd_list, 0, 'ok\n', '')
                 return real_se_run(cmd, *a, **kw)
 
@@ -491,8 +521,8 @@ class SharedShellParityTests(unittest.TestCase):
                 _wait_outcomes()
                 self.assertTrue(outcomes and outcomes[-1][0], f'Game 2 build failed: {outcomes}')
 
-            self.assertTrue(ext_font_calls, '_prepare_fonts must invoke make_ext_font.py')
-            self.assertEqual(Path(ext_font_calls[0][3]), letter_font)
+            self.assertTrue(ext_font_calls, '_prepare_fonts must invoke make_shared_fonts')
+            self.assertEqual(Path(ext_font_calls[0][6]), letter_font)
 
             # Verify both games' archives exist side-by-side under <shared_out>/games/<SafeName> without overwriting each other
             arch1 = shared_out / 'games' / 'Super Mario Bros. Wonder'
@@ -545,8 +575,9 @@ class SharedShellParityTests(unittest.TestCase):
                 self.assertIn('Payload/DmShell.app/DmShell', names)
                 self.assertIn(f'Payload/DmShell.app/Frameworks/DmGame{tid1}.framework/DmGame{tid1}', names)
                 self.assertIn(f'Payload/DmShell.app/Frameworks/DmGame{tid2}.framework/DmGame{tid2}', names)
-                self.assertEqual(zf.read('Payload/DmShell.app/dm/font/standard.ttf'), b'WIN_ARIAL_TTF_BYTES')
-                self.assertEqual(zf.read('Payload/DmShell.app/dm/font/nintendo_ext.ttf'), b'EXT_TTF_BYTES')
+                for fname in ('standard.ttf', 'chinese_simplified.ttf', 'chinese_simplified_ext.ttf',
+                              'chinese_traditional.ttf', 'korean.ttf', 'nintendo_ext.ttf'):
+                    self.assertEqual(zf.read(f'Payload/DmShell.app/dm/font/{fname}'), b'FONT_TTF_BYTES')
                 for exec_entry in (
                     'Payload/DmShell.app/DmShell',
                     f'Payload/DmShell.app/Frameworks/DmGame{tid1}.framework/DmGame{tid1}',
@@ -611,6 +642,71 @@ class SharedShellParityTests(unittest.TestCase):
                 rc = bst.main(['--engine', str(eng), '--out', str(fb_out)])
             self.assertEqual(rc, 0)
             self.assertTrue((fb_out / 'DmShell').is_file())
+
+    def test_build_qt_workflow_bundles_qtsvg_and_faulthandler(self) -> None:
+        wf = (ROOT / '.github' / 'workflows' / 'build-qt.yml').read_text(encoding='utf-8')
+        self.assertIn('--collect-submodules PySide6.QtSvg', wf)
+        self.assertIn('--hidden-import PySide6.QtSvg', wf)
+        self.assertIn('-X faulthandler -m unittest discover', wf)
+        self.assertNotIn('Qt6Svg', wf.split('- name: Trim the bundle', 1)[1].split('- name: Package', 1)[0])
+
+    def test_win_shell_reveal_com_guard_and_offscreen_fallback(self) -> None:
+        import ctypes
+        import types
+        from unittest import mock
+        from nspb_qt import platform_util as pu
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ipa_file = root / 'NX2Apple.ipa'
+            ipa_file.write_bytes(b'ipa')
+            plain_dir = root / 'plain_folder'
+            plain_dir.mkdir()
+
+            # 1. Under QT_QPA_PLATFORM=offscreen on Windows, reveal skips Shell COM and os.startfile
+            seen_popen: list[list[str]] = []
+            with (
+                mock.patch.object(pu, 'IS_WIN', True),
+                mock.patch.object(pu, 'IS_MAC', False),
+                mock.patch.dict(os.environ, {'QT_QPA_PLATFORM': 'offscreen'}, clear=False),
+                mock.patch.object(pu.subprocess, 'Popen', side_effect=lambda cmd, **_kw: seen_popen.append(list(cmd))),
+                mock.patch.object(os, 'startfile', side_effect=AssertionError('must not call os.startfile'), create=True),
+            ):
+                self.assertTrue(pu.reveal(str(ipa_file)))
+                self.assertTrue(pu.reveal(str(plain_dir)))
+            self.assertEqual(len(seen_popen), 2)
+            self.assertEqual(seen_popen[0][0], 'explorer.exe')
+            self.assertTrue(seen_popen[0][1].startswith('/select,'))
+            self.assertEqual(seen_popen[1], ['explorer.exe', os.path.normpath(str(plain_dir.resolve()))])
+
+            # 2. Interactive STA session: CoInitializeEx(S_OK) pairs with CoUninitialize and ILFree
+            calls: list[str] = []
+            fake_ole32 = types.SimpleNamespace(
+                CoInitializeEx=mock.MagicMock(side_effect=lambda _pv, _flag: (calls.append('CoInit'), 0)[1]),
+                CoUninitialize=mock.MagicMock(side_effect=lambda: calls.append('CoUninit')),
+            )
+            fake_shell32 = types.SimpleNamespace(
+                ILCreateFromPathW=mock.MagicMock(side_effect=lambda _p: (calls.append('ILCreate'), 0x1234)[1]),
+                SHOpenFolderAndSelectItems=mock.MagicMock(side_effect=lambda *_a: (calls.append('SHOpen'), 0)[1]),
+                ILFree=mock.MagicMock(side_effect=lambda _pidl: calls.append('ILFree')),
+            )
+            fake_windll = types.SimpleNamespace(ole32=fake_ole32, shell32=fake_shell32)
+            with (
+                mock.patch.dict(os.environ, {'QT_QPA_PLATFORM': ''}, clear=False),
+                mock.patch.object(ctypes, 'windll', fake_windll, create=True),
+            ):
+                self.assertTrue(pu._win_shell_select_item(r'C:\Games\NX2Apple.ipa'))
+            self.assertEqual(calls, ['CoInit', 'ILCreate', 'SHOpen', 'ILFree', 'CoUninit'])
+
+            # 3. MTA thread (RPC_E_CHANGED_MODE = -2147417850) skips SHOpenFolderAndSelectItems and CoUninitialize
+            calls.clear()
+            fake_ole32.CoInitializeEx.side_effect = lambda _pv, _flag: (calls.append('CoInitMTA'), -2147417850)[1]
+            with (
+                mock.patch.dict(os.environ, {'QT_QPA_PLATFORM': ''}, clear=False),
+                mock.patch.object(ctypes, 'windll', fake_windll, create=True),
+            ):
+                self.assertFalse(pu._win_shell_select_item(r'C:\Games\NX2Apple.ipa'))
+            self.assertEqual(calls, ['CoInitMTA'])
 
     def test_pso_archive_progress_and_pinned_emitter_stage_lifecycle(self) -> None:
         """Exercise pso_archive_progress and Model._on_line with the pinned engine's Progress emitter in a headless job."""
@@ -1107,6 +1203,8 @@ class LibraryAndSpaceTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_delete_game_removes_only_its_shared_framework_and_shell_entry(self) -> None:
+        import shutil
+
         from nspb_qt.win.shell_export import ShellGame, ShellLibrary
 
         title_id = '010082A0205AE000'
@@ -1133,7 +1231,15 @@ class LibraryAndSpaceTests(unittest.TestCase):
         plan = lib.GameDeletionPlan.plan(game, shell_root=str(shell_root))
         self.assertEqual([(item.kind, item.paths) for item in plan.items],
                          [('shellFramework', [str(game_framework)])])
-        self.assertEqual(plan.run(), [])
+        trashed: list[str] = []
+
+        def trash(path: str) -> bool:   # the system's Trash stays out of the test
+            trashed.append(path)
+            shutil.rmtree(path)
+            return True
+
+        self.assertEqual(plan.run(trash=trash), [])
+        self.assertEqual(trashed, [str(game_framework)])
         self.assertFalse(game_framework.exists())
         self.assertTrue(other_framework.is_dir())
         self.assertEqual([item.title_id for item in ShellLibrary.load(shell_root).games], [other_id])
@@ -1182,6 +1288,68 @@ class LibraryAndSpaceTests(unittest.TestCase):
         self.assertEqual(freed, 4096)
         self.assertEqual(failed, [])
         self.assertTrue((bf / 'run' / 'save.dat').is_file())
+
+    def test_game_deletion_trashes_selected_paths_and_removes_empty_build_folder(self) -> None:
+        import shutil
+
+        build = self.dir / 'game_build'
+        build.mkdir()
+        cache = build / 'cache'
+        cache.mkdir()
+        (cache / 'data').write_bytes(b'cache')
+        saves = build / 'run'
+        saves.mkdir()
+        (saves / 'save').write_bytes(b'save')
+        archive = self.dir / 'game.nsp'
+        archive.write_bytes(b'archive')
+        plan = lib.GameDeletionPlan('game', [
+            lib.GameDeletionItem('archive', [str(archive)]),
+            lib.GameDeletionItem('buildFolder', [str(cache)]),
+        ], lib.GameDeletionItem('saves', [str(saves)]))
+        trashed: list[str] = []
+
+        def trash(path: str) -> bool:
+            trashed.append(path)
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+            return True
+
+        self.assertEqual(plan.run(trash=trash), [])
+        self.assertEqual(trashed, [str(archive), str(cache)])
+        self.assertTrue((saves / 'save').exists())
+        self.assertTrue(build.exists())
+        self.assertEqual(plan.run(delete_saves=True, trash=trash), [])
+        self.assertEqual(trashed[-1], str(saves))
+        self.assertFalse(build.exists())
+
+    def test_game_deletion_reports_trash_failure_without_removing_path(self) -> None:
+        build = self.dir / 'game_build'
+        build.mkdir()
+        failed_path = build / 'cache'
+        failed_path.write_bytes(b'keep')
+        plan = lib.GameDeletionPlan('game', [lib.GameDeletionItem('buildFolder', [str(failed_path)])])
+
+        def unavailable(path: str) -> bool:
+            raise OSError(path)
+
+        self.assertEqual(plan.run(trash=lambda path: False), [str(failed_path)])
+        self.assertEqual(plan.run(trash=unavailable), [str(failed_path)])
+        self.assertTrue(failed_path.exists())
+        self.assertTrue(build.exists())
+
+    @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'PySide6 is not installed')
+    def test_game_deletion_uses_the_system_trash_by_default(self) -> None:
+        from unittest import mock
+
+        kept = self.dir / 'kept.nsp'
+        kept.write_bytes(b'keep')
+        plan = lib.GameDeletionPlan('game', [lib.GameDeletionItem('archive', [str(kept)])])
+        with mock.patch('PySide6.QtCore.QFile.moveToTrash', return_value=False) as move:
+            self.assertEqual(plan.run(), [str(kept)])
+        move.assert_called_once_with(str(kept))
+        self.assertTrue(kept.exists())
 
     def test_switch2_fallback_banners(self) -> None:
         import json
@@ -1555,7 +1723,9 @@ class ParityWindowTests(unittest.TestCase):
                 hero_label = window.hero.primary_btn.text()
                 self.assertEqual(hero_label, model.t('library.setUpBuild'))
                 self.assertNotEqual(hero_label, model.t('library.newBuild'))
-                self.assertIn(model.t('library.newBuild'), window.new_build_btn.text())
+                self.assertFalse(hasattr(window, 'new_build_btn'))
+                seg_labels = [lbl for _k, lbl in window.nav_seg._items]
+                self.assertIn(model.t('nav.builds'), seg_labels)
             window.hero.primary_btn.click()
             self.assertEqual(window._current_page, 'builds')
             self.assertEqual(model.base_path, 'example.xci')
@@ -1670,9 +1840,10 @@ class ParityWindowTests(unittest.TestCase):
 
             # 5 & 7. Segmented control non-overlapping segments with gap >= 5px
             rects = w.ipa_kind_seg._segment_rects()
-            self.assertEqual(len(rects), 2)
-            r0, r1 = rects[0][2], rects[1][2]
+            self.assertEqual(len(rects), 3)
+            r0, r1, r2 = rects[0][2], rects[1][2], rects[2][2]
             self.assertGreaterEqual(r1.left() - r0.right(), 5.0)
+            self.assertGreaterEqual(r2.left() - r1.right(), 5.0)
 
             # 6. Step 1 & Step 3 reveal buttons + Copy game data button enabled when archive exists,
             # while redundant buttons on the Start Build row stay hidden
@@ -1939,12 +2110,16 @@ class ParityWindowTests(unittest.TestCase):
 
             def checked_se_run(cmd, *a, **kw):
                 cmd_list = [str(c) for c in cmd]
-                if any(c.endswith('make_ext_font.py') for c in cmd_list):
+                if any('make_shared_fonts' in c for c in cmd_list):
                     ext_font_calls.append(cmd_list)
-                    # make_ext_font.py must receive both the output path and the letter font path
-                    if len(cmd_list) < 4 or cmd_list[3] != str(letter_font):
-                        return subprocess.CompletedProcess(cmd_list, 1, '', 'missing letter font argument')
-                    Path(cmd_list[2]).write_bytes(b'EXT_TTF_BYTES')
+                    # make_shared_fonts.build must receive out_dir, std_font, and letter_font
+                    if len(cmd_list) < 7 or cmd_list[5] != str(std_font) or cmd_list[6] != str(letter_font):
+                        return subprocess.CompletedProcess(cmd_list, 1, '', 'missing font argument')
+                    out_dir = Path(cmd_list[4])
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    for fname in ('standard.ttf', 'chinese_simplified.ttf', 'chinese_simplified_ext.ttf',
+                                  'chinese_traditional.ttf', 'korean.ttf', 'nintendo_ext.ttf'):
+                        (out_dir / fname).write_bytes(b'FONT_TTF_BYTES')
                     return subprocess.CompletedProcess(cmd_list, 0, 'ok\n', '')
                 return real_se_run(cmd, *a, **kw)
 
@@ -1965,8 +2140,8 @@ class ParityWindowTests(unittest.TestCase):
                         break
                     time.sleep(0.05)
 
-            self.assertTrue(ext_font_calls, '_prepare_fonts must invoke make_ext_font.py')
-            self.assertEqual(ext_font_calls[0][3], str(letter_font))
+            self.assertTrue(ext_font_calls, '_prepare_fonts must invoke make_shared_fonts')
+            self.assertEqual(ext_font_calls[0][6], str(letter_font))
 
             build_cmds = [(c, e) for c, e in seen_cmds if '--progress' in c]
             self.assertEqual(len(build_cmds), 1)
@@ -2034,10 +2209,10 @@ class ParityWindowTests(unittest.TestCase):
                 self.assertIn('Payload/DmShell.app/DmShell', names)
                 self.assertIn(f'Payload/DmShell.app/Frameworks/DmGame{tid1}.framework/DmGame{tid1}', names)
                 self.assertIn(f'Payload/DmShell.app/Frameworks/DmGame{tid2}.framework/DmGame{tid2}', names)
-                self.assertIn('Payload/DmShell.app/dm/font/standard.ttf', names)
-                self.assertIn('Payload/DmShell.app/dm/font/nintendo_ext.ttf', names)
-                self.assertEqual(zf.read('Payload/DmShell.app/dm/font/standard.ttf'), b'STD_TTF_BYTES')
-                self.assertEqual(zf.read('Payload/DmShell.app/dm/font/nintendo_ext.ttf'), b'EXT_TTF_BYTES')
+                for fname in ('standard.ttf', 'chinese_simplified.ttf', 'chinese_simplified_ext.ttf',
+                              'chinese_traditional.ttf', 'korean.ttf', 'nintendo_ext.ttf'):
+                    self.assertIn(f'Payload/DmShell.app/dm/font/{fname}', names)
+                    self.assertEqual(zf.read(f'Payload/DmShell.app/dm/font/{fname}'), b'FONT_TTF_BYTES')
                 # Verify Unix executable permission bits (0755) on DmShell and both framework binaries
                 for exec_entry in (
                     'Payload/DmShell.app/DmShell',
@@ -2147,6 +2322,9 @@ class ParityWindowTests(unittest.TestCase):
         self.assertIn('tools/build_shell_template.py', wf)
         self.assertIn('--hidden-import nspb_qt.win.shell_export', wf)
         self.assertIn('--add-data "shell_template${PATHSEP}shell_template"', wf)
+        self.assertIn('--collect-submodules PySide6.QtSvg', wf)
+        self.assertIn('--hidden-import PySide6.QtSvg', wf)
+        self.assertIn('-X faulthandler', wf)
 
     def test_real_onboarding_dialog_step2_live_progress_and_button_lock(self) -> None:
         """Instantiate the real OnboardingDialog with a real Model and verify live signal-driven
@@ -2665,6 +2843,178 @@ class ParityWindowTests(unittest.TestCase):
                     w.hero.primary_btn.click()
                     self.app.processEvents()
             self.assertEqual(revealed, [str(fw_dir), str(fw_dir)])
+
+    def test_keyboard_focus_filter_stays_off_qapplication_and_survives_teardown(self) -> None:
+        import gc
+        from unittest import mock
+        from PySide6.QtCore import QEvent, QObject, Qt
+        from PySide6.QtGui import QFocusEvent
+        from PySide6.QtWidgets import QToolButton
+        from nspb_qt.model import Model
+        from nspb_qt.ui import MainWindow
+        from nspb_qt.widgets import KeyboardFocusFilter
+
+        seen_watched: list[QObject] = []
+        orig_filter = KeyboardFocusFilter.eventFilter
+
+        def spy_filter(flt_self, watched, event):
+            seen_watched.append(watched)
+            return orig_filter(flt_self, watched, event)
+
+        from nspb_qt import platform_util as pu_mod
+
+        with (
+            mock.patch.object(KeyboardFocusFilter, 'eventFilter', spy_filter),
+            mock.patch.object(Model, 'check_deps', lambda self: None),
+            mock.patch.object(Model, 'check_upstream_updates', lambda self: None),
+            mock.patch.object(pu_mod, 'find_python', return_value=(sys.executable, True, '3.12.0')),
+        ):
+            for _ in range(3):
+                m = Model()
+                w = MainWindow(m)
+                try:
+                    w.resize(1120, 780)
+                    w.show()
+                    self.assertIn('fusion', self.app.style().objectName().lower())
+                    w._switch_page('library')
+                    self.app.processEvents()
+                    w._switch_page('builds')
+                    self.app.processEvents()
+                    w._switch_page('settings')
+                    self.app.processEvents()
+
+                    # Never install an application-wide filter on QApplication
+                    self.assertIsNone(getattr(self.app, '_nspb_kb_focus_filter', None))
+
+                    # Unrelated QObject events never enter KeyboardFocusFilter
+                    seen_watched.clear()
+                    plain_obj = QObject()
+                    self.app.sendEvent(plain_obj, QEvent(QEvent.Type.User))
+                    self.assertEqual(seen_watched, [])
+
+                    # QLineEdit internal clear button is excluded from KeyboardFocusFilter
+                    clear_btns = [
+                        b for b in w.search_input.findChildren(QToolButton)
+                        if b.objectName().startswith('qt_')
+                    ]
+                    for cb in clear_btns:
+                        self.assertFalse(getattr(cb, '_nspb_kb_flt_attached', False))
+
+                    # Interactive buttons track keyboard focus, clear cleanly on FocusOut, and
+                    # repolish away the cached cream border on subsequent MouseFocusReason
+                    w.activateWindow()
+                    w._switch_page('builds')
+                    self.app.processEvents()
+                    btn = w.out_btn
+
+                    def _top_border_rgb(target_btn):
+                        img = target_btn.grab().toImage()
+                        c = img.pixelColor(img.width() // 2, 0)
+                        return (c.red(), c.green(), c.blue())
+
+                    base_rgb = _top_border_rgb(btn)
+                    self.assertNotEqual(base_rgb, (255, 240, 214))
+
+                    btn.setFocus(Qt.TabFocusReason)
+                    self.app.processEvents()
+                    self.assertTrue(bool(btn.property('kbFocus')))
+                    self.assertEqual(_top_border_rgb(btn), (255, 240, 214))
+
+                    btn.clearFocus()
+                    self.app.processEvents()
+                    self.assertFalse(bool(btn.property('kbFocus')))
+
+                    btn.setFocus(Qt.MouseFocusReason)
+                    self.app.processEvents()
+                    self.assertFalse(bool(btn.property('kbFocus')))
+                    self.assertEqual(_top_border_rgb(btn), base_rgb)
+
+                    # Dynamically created buttons also receive KeyboardFocusFilter
+                    from PySide6.QtWidgets import QAbstractButton, QPushButton
+                    from nspb_qt import build_failure as bf_mod
+                    from nspb_qt.model import Dep, DepState
+
+                    popup = w._ensure_engine_popup()
+                    popup_btns = popup.findChildren(QAbstractButton)
+                    self.assertGreater(len(popup_btns), 0)
+                    for pb in popup_btns:
+                        self.assertTrue(getattr(pb, '_nspb_kb_flt_attached', False))
+                    popup.close()
+
+                    with mock.patch.object(type(m), 'selectable_titles', new_callable=mock.PropertyMock, return_value=('0100AAA000001000', '0100BBB000002000')):
+                        m.failure = bf_mod.Failure(kind=bf_mod.SEVERAL_GAMES, detail='pick one', title_ids=('0100AAA000001000', '0100BBB000002000'))
+                        w._show_failure()
+                        title_btns = [
+                            w.title_buttons.itemAt(i).widget()
+                            for i in range(w.title_buttons.count())
+                            if isinstance(w.title_buttons.itemAt(i).widget(), QPushButton)
+                        ]
+                        self.assertEqual(len(title_btns), 2)
+                        for tb in title_btns:
+                            self.assertTrue(getattr(tb, '_nspb_kb_flt_attached', False))
+                        m.failure = None
+                        w._show_failure()
+
+                    with mock.patch.object(type(w.queue_card.q), 'awaiting_resume', new_callable=mock.PropertyMock, return_value=True):
+                        w.queue_card.refresh()
+                        resume_btns = w.queue_card.rows_host.findChildren(QPushButton)
+                        self.assertGreater(len(resume_btns), 0)
+                        for rb in resume_btns:
+                            self.assertTrue(getattr(rb, '_nspb_kb_flt_attached', False))
+                    w.queue_card.refresh()
+
+                    w._onboarding_checked = True
+                    m.deps = [Dep('python', 'dep.python', 'dep.python.hint', DepState.MISSING, '', install=lambda: True)]
+                    m.deps_checked = True
+                    w._refresh_deps()
+                    dep_rw = w._dep_row_widgets['python']
+                    self.assertIsNone(getattr(dep_rw['frame'], '_nspb_kb_focus_filter', None))
+                    self.assertTrue(getattr(dep_rw['install_btn'], '_nspb_kb_flt_attached', False))
+
+                    w.close()
+                    self.assertFalse(w._init_timer.isActive())
+                    self.assertEqual(w._model_connections, [])
+                finally:
+                    self._delete(m, w)
+                    gc.collect()
+
+    def test_centered_column_widget_never_diverges_in_scroll_area(self) -> None:
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtWidgets import QLabel, QScrollArea, QVBoxLayout, QWidget
+        from nspb_qt.widgets import CenteredColumnWidget
+
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.addCleanup(lambda: (sc.close(), sc.deleteLater(), self.app.sendPostedEvents(None, QEvent.DeferredDelete), self.app.processEvents()))
+
+        host = QWidget()
+        host_col = QVBoxLayout(host)
+        host_col.setContentsMargins(0, 0, 0, 0)
+        host_col.setSpacing(0)
+
+        col = CenteredColumnWidget(max_width=920, min_h_margin=28, top_margin=28, bottom_margin=36)
+        wide_child = QWidget()
+        wide_child.setMinimumWidth(960)
+        wrap_lbl = QLabel('Before your first build, finish setup ' * 12)
+        wrap_lbl.setWordWrap(True)
+        col.body_col.addWidget(wide_child)
+        col.body_col.addWidget(wrap_lbl)
+        host_col.addWidget(col)
+        sc.setWidget(host)
+
+        sc.resize(1120, 620)
+        sc.show()
+
+        observed_widths: list[int] = []
+        for _ in range(12):
+            self.app.processEvents()
+            observed_widths.append(col.width())
+
+        self.assertEqual(len(set(observed_widths)), 1, f'width diverged across layout passes: {observed_widths}')
+        self.assertLessEqual(observed_widths[-1], sc.viewport().width())
+        self.assertLessEqual(col.column_host.width(), 920)
+        sc.close()
 
 
 if __name__ == '__main__':

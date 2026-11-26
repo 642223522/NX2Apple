@@ -7,6 +7,8 @@ import NXLauncher
 struct ManageActions {
     var rebuild: () -> Void = {}
     var openOnDevice: () -> Void = {}
+    var launchWithEngine: (EngineUpstreamKind) -> Void = { _ in }
+    var setDefaultEngine: (EngineUpstreamKind) -> Void = { _ in }
     var options: () -> Void = {}
     var saves: () -> Void = {}
     var cheats: () -> Void = {}
@@ -34,9 +36,23 @@ struct ManageItem: Identifiable {
     /// Build again is off while a build runs or with no recorded inputs, Remove while this game is the one building.
     static func list(game: LibraryGame, labels t: (String) -> String, running: Bool, olderTools: Bool, activeBuildID: UUID?,
                      hasBuildFolder: Bool, buildFilesTitle: String? = nil, hasLog: Bool = false, deviceName: String, launching: Bool = false,
+                     activeUpstream: EngineUpstreamKind? = nil, builtUpstreams: [EngineUpstreamKind] = [],
                      actions a: ManageActions) -> [ManageItem] {
         var items = [ManageItem(id: "rebuild", symbol: "arrow.clockwise", title: t(olderTools ? "library.rebuild" : "library.buildAgain"),
                                 enabled: !running && !game.inputs["base", default: []].isEmpty, run: a.rebuild)]
+        if builtUpstreams.count > 1 {
+            let current = activeUpstream ?? builtUpstreams.first
+            for upstream in builtUpstreams where upstream != current {
+                items.append(.init(id: "launch." + upstream.rawValue, symbol: "play.circle",
+                                   title: String(format: t("library.launchWithEngine"), upstream.displayName),
+                                   enabled: !launching, run: { a.launchWithEngine(upstream) }))
+            }
+            for upstream in builtUpstreams where upstream != current {
+                items.append(.init(id: "default." + upstream.rawValue, symbol: "checkmark.circle",
+                                   title: String(format: t("library.setDefaultEngine"), upstream.displayName),
+                                   run: { a.setDefaultEngine(upstream) }))
+            }
+        }
         if game.isReady {
             if game.onDevice {
                 items.append(.init(id: "device", symbol: "iphone", title: String(format: t("dev.open"), deviceName),
@@ -133,7 +149,7 @@ struct ManageButtonLabel: View {
     var body: some View {
         HStack(spacing: 9) {
             Image(systemName: "ellipsis.circle").font(.system(size: 27, weight: .ultraLight))
-            Text(title).font(.manrope(13))
+            Text(title).font(DS.Font.body)
         }
         .foregroundStyle(LauncherPalette.textStrong).contentShape(Rectangle())
     }
@@ -176,12 +192,12 @@ struct ManageMenuPanel: View {
         .onDisappear(perform: stopKeys)
     }
 
-    private func row(_ item: ManageItem, index: Int) -> some View {
+    @ViewBuilder private func row(_ item: ManageItem, index: Int) -> some View {
         let tint = item.destructive ? LauncherPalette.danger : LauncherPalette.text
-        return Button { activate(item) } label: {
+        let button = Button { activate(item) } label: {
             HStack(spacing: 11) {
                 Image(systemName: item.symbol).font(.system(size: 13, weight: .medium)).frame(width: 18)
-                Text(item.title).font(.manrope(13, .medium)).lineLimit(1)
+                Text(item.title).font(DS.Font.body).lineLimit(1)
                 Spacer(minLength: 0)
             }
             .foregroundStyle(tint).opacity(item.enabled ? 1 : 0.4)
@@ -194,7 +210,8 @@ struct ManageMenuPanel: View {
         .help(item.hint ?? "")
         .onHover { inside in if inside && item.enabled { highlighted = index } else if !inside && highlighted == index { highlighted = nil } }
         .accessibilityLabel(item.title)
-        .padTarget(item.padID, scope: "manage", radius: 8) { activate(item) }
+        if item.enabled { button.padTarget(item.padID, scope: "manage", radius: 8) { activate(item) } }
+        else { button }
     }
 
     private func activate(_ item: ManageItem) {
@@ -216,11 +233,14 @@ struct ManageMenuPanel: View {
     private func startKeys() {
         stopKeys()
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.modifierFlags.contains(.command) { close(); return event }
             switch event.keyCode {
+            case 123, 124: break
             case 125: step(1)
             case 126: step(-1)
-            case 36, 76: if let i = highlighted, items.indices.contains(i) { activate(items[i]) }
+            case 36, 76, 49: if let i = highlighted, items.indices.contains(i) { activate(items[i]) }
             case 53: close()
+            case 48: close(); return event
             default: return event
             }
             return nil

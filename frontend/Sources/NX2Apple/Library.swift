@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import NXCore
 import NXModel
@@ -38,9 +39,13 @@ struct LibraryGame: Codable, Identifiable, Equatable {
     var hasShellFramework = false
     var installedViaShellReceipt = false
     var shellIPAExists = false
+    var macBuilds: [String: LibraryMacBuild] = [:]
+    var ipaBuilds: [String: String] = [:]
+    var preferredMacUpstream: String? = nil
 
     /// An empty path means there is no Mac build. It is not read, because URL(fileURLWithPath:) would make it the current folder.
-    private var playableMacBundle: MacGameBundle? {
+    /// Reads the bundle on every call: a caller that needs both `isReady` and `playVersion` reads it once here.
+    var playableMacBundle: MacGameBundle? {
         guard !appPath.isEmpty, let app = try? MacGameBundle.read(URL(fileURLWithPath: appPath)),
               app.titleID == titleID else { return nil }
         return app
@@ -55,6 +60,13 @@ struct LibraryGame: Codable, Identifiable, Equatable {
         guard primary == .build else { return nil }
         let trimmed = sourceVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Whether the library holds a base package or game folder path to build or queue from.
+    var hasQueueableSources: Bool {
+        let hasBase = inputs["base"]?.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        let hasFolder = inputs[GameLibrary.folderInput]?.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        return hasBase || hasFolder
     }
 
     /// What the hero's primary button does: play the Mac app, open the installed iPhone app, else build (an IPA alone is not a reason to show anything else).
@@ -98,6 +110,9 @@ extension LibraryGame {
         hasShellFramework = try c.decodeIfPresent(Bool.self, forKey: .hasShellFramework) ?? false
         installedViaShellReceipt = try c.decodeIfPresent(Bool.self, forKey: .installedViaShellReceipt) ?? false
         shellIPAExists = try c.decodeIfPresent(Bool.self, forKey: .shellIPAExists) ?? false
+        macBuilds = (try? c.decodeIfPresent([String: LibraryMacBuild].self, forKey: .macBuilds)) ?? [:]
+        ipaBuilds = (try? c.decodeIfPresent([String: String].self, forKey: .ipaBuilds)) ?? [:]
+        preferredMacUpstream = try c.decodeIfPresent(String.self, forKey: .preferredMacUpstream)
     }
 }
 
@@ -140,6 +155,9 @@ final class GameLibrary: ObservableObject {
     @Published private(set) var scanning = false
     @Published var skippedItems: [SkippedLibraryItem] = []
     @Published var dismissedSkippedPaths: Set<String> = []
+    let played = PassthroughSubject<UUID, Never>()
+    @Published var connectedDeviceFrameworks: [String: DeviceFrameworkEntry] = [:]
+    @Published var connectedDeviceID = ""
     /// The keys saved in Settings: their header_key finds packages whose name has no title ID (#1012). The launcher sets it.
     var keysFile: () -> String = { "" }
     /// Test hook run at the start of each background folder scan pass.
@@ -147,7 +165,11 @@ final class GameLibrary: ObservableObject {
     private var scanGeneration = 0
     private var pendingRescanRepo: String?
     private let file: URL
+    private let artworkStateCache = LibraryArtworkStateCache()
+    private var activeObserver: NSObjectProtocol?
     let artworkDirectory: URL   // where this library's artwork lives: the store's, or a temporary one in tests
+    let defaults: UserDefaults
+    let persistsDefaultsPreference: Bool
     private struct Snapshot: Codable {
         let games: [LibraryGame]
         let folder: String
@@ -156,7 +178,9 @@ final class GameLibrary: ObservableObject {
 
     /// `artwork` defaults to the store's folder for the app's own library, and to an `artwork` folder beside any other `file`: a library
     /// kept elsewhere (a test's) never reads, copies into or deletes from the player's artwork.
-    init(file: URL? = nil, volumes: String = "/Volumes", artwork: URL? = nil) {
+    init(file: URL? = nil, volumes: String = "/Volumes", artwork: URL? = nil, defaults: UserDefaults? = nil) {
+        self.persistsDefaultsPreference = defaults != nil || file == nil
+        self.defaults = defaults ?? .standard
         artworkDirectory = artwork ?? file.map { $0.deletingLastPathComponent().appendingPathComponent("artwork", isDirectory: true) } ?? ArtworkStore.shared.directory
         self.file = file ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("NS Port Builder/library.json")
@@ -170,8 +194,30 @@ final class GameLibrary: ObservableObject {
             }
             catch { self.error = error.localizedDescription }
         }
+        migrateLegacyBuildsIfNeeded()
         pruneMissingPaths(volumes: volumes)
-        selectedID = games.first?.id
+        selectedID = defaultSelectedID()
+        activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.invalidateArtworkStates()
+        }
+    }
+
+    deinit {
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+    }
+
+    func artworkState(for game: LibraryGame, building: Bool = false, queued: Bool = false) -> LibraryArtworkState {
+        artworkStateCache.state(for: game, building: building, queued: queued, onConnectedDevice: connectedDeviceFramework(for: game.titleID) != nil)
+    }
+
+    func cachedArtworkStates(buildingID: UUID? = nil, queuedTitleIDs: Set<String> = []) -> [UUID: LibraryArtworkState] {
+        artworkStateCache.states(for: games, buildingID: buildingID, queuedTitleIDs: queuedTitleIDs, connectedTitleIDs: Set(connectedDeviceFrameworks.keys))
+    }
+
+    func invalidateArtworkStates(for id: UUID? = nil) { artworkStateCache.invalidate(id: id) }
+
+    private func defaultSelectedID() -> UUID? {
+        LibrarySort.load().ordered(games, lang: Lang.initial(), states: cachedArtworkStates()).first?.id
     }
 
     /// A path on an external volume (`/Volumes/<name>/...`) whose mount point is absent: the drive is not connected, so the file is
@@ -185,21 +231,16 @@ final class GameLibrary: ObservableObject {
     /// when something changed; run on load and after a scan, never from a view.
     func pruneMissingPaths(volumes: String = "/Volumes") {
         let fm = FileManager.default
-        func gone(_ path: String, plist: Bool = false) -> Bool {
-            !path.isEmpty && !Self.onUnmountedVolume(path, volumes: volumes) && !fm.fileExists(atPath: plist ? path + "/Info.plist" : path)
-        }
-        var changed = false
+        var changed = pruneMultiBuilds(volumes: volumes, persist: false)
         for index in games.indices {
-            let game = games[index]
-            if gone(game.appPath) { games[index].appPath = ""; changed = true }
-            if gone(game.ipaPath) { games[index].ipaPath = ""; changed = true }
-            if gone(game.iosAppPath, plist: true) {
+            let path = games[index].iosAppPath
+            if !path.isEmpty && !Self.onUnmountedVolume(path, volumes: volumes) && !fm.fileExists(atPath: path + "/Info.plist") {
                 games[index].iosAppPath = ""
                 if !games[index].installedViaShellReceipt { games[index].installedDevice = "" }
                 changed = true
             }
         }
-        if changed { save() }
+        if changed { invalidateArtworkStates(); save() }
     }
 
     var selected: LibraryGame? { games.first { $0.id == selectedID } }
@@ -476,17 +517,14 @@ final class GameLibrary: ObservableObject {
                         } else { self.upsert(source) }
                     }
                     for url in apps {
-                        guard let info = try? MacGameBundle.read(url) else { continue }
-                        if let existing = self.games.first(where: { $0.titleID == info.titleID }), existing.isReady {
-                            self.learnTitleNames(existing, from: info, at: url)
-                            continue
-                        }
-                        _ = try? self.addApp(url)
+                        _ = try? self.mergeDiscoveredApp(url)
                     }
                     let knownIDs = Self.knownBaseTitleIDSet(from: self.games.map(\.titleID) + sources.map(\.titleID))
                     self.applySkippedItems(Self.resolveSkippedItems(rawSkipped, knownBaseTitleIDs: knownIDs))
                     self.pruneMissingPaths()
-                    self.selectedID = previousSelection ?? self.games.first?.id
+                    self.invalidateArtworkStates()
+                    let validPrevious = previousSelection.flatMap { id in self.games.contains { $0.id == id } ? id : nil }
+                    self.selectedID = validPrevious ?? self.defaultSelectedID()
                 }
                 if let nextRepo = self.pendingRescanRepo {
                     self.pendingRescanRepo = nil
@@ -506,13 +544,19 @@ final class GameLibrary: ObservableObject {
 
     @discardableResult func addApp(_ url: URL) throws -> UUID {
         let app = try MacGameBundle.read(url)
-        var game = games.first { $0.titleID == app.titleID } ?? LibraryGame(titleID: app.titleID, name: app.name)
-        game.name = app.name
-        if !app.titleNames.isEmpty { game.titleNames = app.titleNames }   // an older app has none: keep what TitleNameLookup read
-        game.appPath = url.standardizedFileURL.path
-        upsert(game)
-        selectedID = game.id
-        return game.id
+        let id = try mergeDiscoveredApp(url)
+        if var game = games.first(where: { $0.id == id }) {
+            let upstream = app.upstream
+            game.macBuilds[upstream.rawValue] = LibraryMacBuild(
+                upstream: upstream, appPath: url.standardizedFileURL.path,
+                toolsCommit: game.macBuilds[upstream.rawValue]?.toolsCommit ?? "",
+                lastUpdated: game.macBuilds[upstream.rawValue]?.lastUpdated
+            )
+            game.syncActiveBuilds(defaults: preferenceDefaults)
+            upsert(game)
+        }
+        selectedID = id
+        return id
     }
 
     @MainActor @discardableResult func rememberInputs(_ model: BuildStore) -> UUID? {
@@ -524,8 +568,11 @@ final class GameLibrary: ObservableObject {
             }
             game.lastTarget = model.target
             if !model.effectiveOutputFolder.isEmpty,
-               let existing = MacAppOutput.existing(in: URL(fileURLWithPath: model.effectiveOutputFolder), titleID: titleID, preferred: game.appPath) {
-                game.appPath = existing.path
+               let existing = MacAppOutput.existing(in: URL(fileURLWithPath: model.effectiveOutputFolder), titleID: titleID, upstream: .nxnative, preferred: game.macBuild(for: .nxnative)?.appPath ?? "") {
+                game.macBuilds[EngineUpstreamKind.nxnative.rawValue] = LibraryMacBuild(
+                    upstream: .nxnative, appPath: existing.path, toolsCommit: game.macBuild(for: .nxnative)?.toolsCommit ?? ""
+                )
+                game.syncActiveBuilds(defaults: preferenceDefaults)
             }
             upsert(game)
             selectedID = game.id
@@ -543,46 +590,48 @@ final class GameLibrary: ObservableObject {
         game.outputDirectory = model.outDir
         if !model.gameDir.isEmpty { game.sourceFolder = model.gameDir }
         game.lastTarget = model.target
-        // An existing output is linked only after validating its metadata and executables.
+        // An existing output is linked only after validating its metadata and executables for the active build engine.
         let dir = model.outDir.isEmpty ? model.inputFolder : model.outDir
-        if let existing = MacAppOutput.existing(in: URL(fileURLWithPath: dir), titleID: model.gameTitleID, preferred: game.appPath) {
-            game.appPath = existing.path
+        let buildUpstream = model.buildUpstream
+        if let existing = MacAppOutput.existing(in: URL(fileURLWithPath: dir), titleID: model.gameTitleID, upstream: buildUpstream, preferred: game.macBuild(for: buildUpstream)?.appPath ?? "") {
+            game.macBuilds[buildUpstream.rawValue] = LibraryMacBuild(
+                upstream: buildUpstream, appPath: existing.path, toolsCommit: game.macBuild(for: buildUpstream)?.toolsCommit ?? ""
+            )
+            game.syncActiveBuilds(defaults: preferenceDefaults)
         }
         upsert(game)
-        selectedID = game.id
         return game.id
     }
 
-    func recordCompletedApp(path: String, commit: String = "", for id: UUID) {
+    func recordCompletedApp(path: String, commit: String = "", for id: UUID, isFastRefresh: Bool = false) {
         guard var game = games.first(where: { $0.id == id }),
               let app = try? MacGameBundle.read(URL(fileURLWithPath: path)),
               app.titleID == game.titleID || game.titleID.hasPrefix("/") else { return }
-        // An entry keyed by its path (the base package's name carried no title ID) now learns the real one. If the
-        // library already lists that game, this build replaces it: what the user set on the old entry carries over.
         if game.titleID != app.titleID, let old = games.first(where: { $0.id != id && $0.titleID == app.titleID }) {
-            game.artworkPath = old.artworkPath
-            game.artwork = old.artwork
             carryArtwork(of: old.id, to: id)
-            game.launchOptions = old.launchOptions
-            game.mods = old.mods
-            game.iosAppPath = old.iosAppPath
-            game.installedDevice = old.installedDevice
-            game.ipaPath = old.ipaPath
-            game.archivePath = old.archivePath
-            if game.customName.isEmpty { game.customName = old.customName }   // the player's name for it (Manage > Rename)
-            if game.titleNames.isEmpty { game.titleNames = old.titleNames }   // until the new app's own names replace them below
+            game.mergeCarriedState(from: old)
+            if selectedID == old.id { selectedID = game.id }
             games.removeAll { $0.id == old.id }
         }
+        let upstream = app.upstream
         game.titleID = app.titleID
-        game.appPath = path
         game.name = app.name
         if !app.titleNames.isEmpty { game.titleNames = app.titleNames }
-        game.toolsCommit = commit   // empty for a checkout without git: nothing to compare, rather than an older build's commit
+        game.macBuilds[upstream.rawValue] = LibraryMacBuild(upstream: upstream, appPath: path, toolsCommit: commit, lastUpdated: Date())
+        if !isFastRefresh {
+            if let preferenceDefaults {
+                DefaultBuildPreference.set(upstream, titleID: app.titleID, defaults: preferenceDefaults)
+            }
+            game.preferredMacUpstream = upstream.rawValue
+        }
+        if upstream == .nxnative || game.macBuilds.count == 1 {
+            game.toolsCommit = commit
+        }
+        game.syncActiveBuilds(defaults: preferenceDefaults)
         upsert(game)
         if game.launchOptions[MacGameMode.optionEnv] == "1" {
             applyMacGameModeOption(enabled: true, for: game.id, appPath: path)
         }
-        selectedID = game.id
     }
 
     /// Only a choice that differs from the game's default is kept, so a setting left at its default follows a later build's.
@@ -619,7 +668,7 @@ final class GameLibrary: ObservableObject {
             guard let settings = LaunchSetting.read(app: game.appPath) else { continue }
             SavedChoices(app: game.appPath, titleID: game.titleID).preselectLanguage(settings)
         }
-        if changed { save() }
+        if changed { invalidateArtworkStates(); save() }
     }
 
     func resetLaunchOptions(for id: UUID) {
@@ -716,15 +765,20 @@ final class GameLibrary: ObservableObject {
     }
 
     func remove(_ id: UUID) {
+        if let preferenceDefaults, let removed = games.first(where: { $0.id == id }) {
+            DefaultBuildPreference.set(nil, titleID: removed.titleID, defaults: preferenceDefaults)
+        }
         games.removeAll { $0.id == id }
+        invalidateArtworkStates(for: id)
         try? FileManager.default.removeItem(at: ArtworkStore.customDirectory(for: id, in: artworkDirectory))   // our copies, never the game's files
-        if selectedID == id { selectedID = games.first?.id }
+        if selectedID == id { selectedID = defaultSelectedID() }
         save()
     }
 
     @discardableResult func upsert(_ game: LibraryGame) -> Bool {   // internal: LibraryGame+Names.swift
         if let index = games.firstIndex(where: { $0.id == game.id }) { games[index] = game }
         else { games.append(game) }
+        invalidateArtworkStates(for: game.id)
         if !skippedItems.isEmpty, game.titleID.count == 16, UInt64(game.titleID, radix: 16) != nil {
             let baseUpper = game.titleID.uppercased()
             applySkippedItems(skippedItems.filter { $0.expectedBaseTitleID != baseUpper })

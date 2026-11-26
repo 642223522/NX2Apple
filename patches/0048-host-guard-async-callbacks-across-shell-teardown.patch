@@ -9,7 +9,7 @@ Reason: Guard async callbacks across iOS shell teardown and join host background
 Issue: LNPANDY/NX2Apple (v1.5.0 local)
 ---
  dm/gfx/nvn/nvn_mtl.m              | 14 ++++++--
- dm/host/haptics_apple.m           | 37 +++++++++++++++-----
+ dm/host/haptics_apple.m           | 42 +++++++++++++++++------
  dm/host/hle_cheats.c              | 27 ++++++++++++---
  dm/host/hle_codec_video.c         | 53 ++++++++++++++++++++++++++++
  dm/host/hle_lifecycle.c           | 12 ++++++-
@@ -19,21 +19,21 @@ Issue: LNPANDY/NX2Apple (v1.5.0 local)
  dm/host/tests/t_controllers_mac.m |  1 +
  dm/host/tests/t_haptics_apple.m   | 48 ++++++++++++++++++++++++++
  dm/ios/Sources/DmGamepad.m        |  2 ++
- 11 files changed, 237 insertions(+), 21 deletions(-)
+ 11 files changed, 240 insertions(+), 23 deletions(-)
 
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
-index 50cdd92..b4ba610 100644
+index eae61c0..a53fc54 100644
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -93,6 +93,7 @@ static inline uint64_t tex_slot_h(const uint64_t *tex, const uint64_t *img, unsi
- static int g_warm_started;
- static void warm_claim(void);
- static _Atomic int g_gfx_teardown;
+@@ -126,6 +126,7 @@ static inline uint64_t tex_slot_h(const uint64_t *tex, const uint64_t *img, unsi
+ static id<MTLFunction> g_draw_tex_vf, g_draw_tex_ff;
+ static id<MTL4ArgumentTable> g_draw_tex_at;
+ static int g_draw_tex_failed;
 +static _Atomic uint64_t g_defer_gen __attribute__((section("__DATA,__dm_keep")));
  static dispatch_group_t g_bg_group __attribute__((section("__DATA,__dm_keep")));
  static dispatch_once_t g_bg_group_once __attribute__((section("__DATA,__dm_keep")));
  static inline dispatch_group_t bg_group(void) {
-@@ -645,13 +646,18 @@ static void defer_obj_at(id obj, int keep_resident, uint64_t fence) {
+@@ -1057,13 +1058,18 @@ static void defer_obj_at(id obj, int keep_resident, uint64_t fence) {
  // oe::PopNotificationMessage and submits nothing, while its streaming threads remade a run of about 10 MB of a virtual pool 70 times a second (vrun_set). Each old buffer waited for
  // the next submission's fence, and GPU allocated went from 11 to 20 GB in 12 s, with 6.7 GB of swap in 20 s (PR #1392). Entries handed back while g_smu was busy are tried again 10 ms later
  static _Atomic int g_defer_queued;
@@ -55,27 +55,27 @@ index 50cdd92..b4ba610 100644
      } });
  }
  // What a drain takes out of the residency set leaves it, and is released, at the set's next commit, which the next submission makes. With none open none may come: the drain is
-@@ -18453,6 +18459,7 @@ void mem_census(const char *why) { @autoreleasepool {
+@@ -23669,6 +23675,7 @@ static void cpu_pool_free_cb(void *v) {
  
  void dm_gfx_teardown(void) { @autoreleasepool {
      atomic_store(&g_gfx_teardown, 1);
 +    atomic_fetch_add(&g_defer_gen, 1);
      mtl_present_discard(1);
-     dispatch_group_wait(bg_group(), DISPATCH_TIME_FOREVER);
- 
-@@ -18704,6 +18711,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
-     g_ev = nil; g_mdi_ev = nil; g_ext_ev = nil;
+     nvn_hle_wait_suspend();
+     if (g_mp_src) {
+@@ -24131,6 +24138,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_pre_out = nil;
      g_q4 = nil; g_q = nil; g_dev = nil;
      g_feedback_q = nil;
 +    atomic_fetch_add(&g_defer_gen, 1);
-     atomic_store(&g_gfx_teardown, 0);
- } }
- #pragma clang attribute pop
+ }
+     atomic_store(&g_image_heap_n, 0);
+     atomic_store(&g_image_heap_comp_n, 0);
 diff --git a/dm/host/haptics_apple.m b/dm/host/haptics_apple.m
-index 203363e..ce6153b 100644
+index dab22c5..fc750c3 100644
 --- a/dm/host/haptics_apple.m
 +++ b/dm/host/haptics_apple.m
-@@ -13,6 +13,7 @@
+@@ -15,6 +15,7 @@
  #endif
  #include <math.h>
  #include <pthread.h>
@@ -83,7 +83,7 @@ index 203363e..ce6153b 100644
  #include <time.h>
  
  @interface DmRumbleChannel : NSObject
-@@ -37,6 +38,8 @@ - (void)stop;
+@@ -39,6 +40,8 @@ - (void)stop;
  @end
  
  static dispatch_queue_t queue;
@@ -91,8 +91,8 @@ index 203363e..ce6153b 100644
 +static _Atomic int g_haptics_down __attribute__((section("__DATA,__dm_keep")));
  static NSMutableArray<DmRumbleChannel *> *channels[DM_PLAYERS];
  static GCController *controllers[DM_PLAYERS];
- static GCHapticsLocality controllerLocalities[DM_PLAYERS];
-@@ -128,8 +131,9 @@ - (void)halt {
+ static id outputOwners[DM_PLAYERS]; // protected by routeLock
+@@ -130,8 +133,9 @@ - (void)halt {
          self.pattern = nil; self.previous = nil; self.level = (dm_haptic_level){0, 0};
          NSTimeInterval left = self.engine ? self.pulseEnd - self.engine.currentTime : 0;
          if (left > 0) {
@@ -103,7 +103,7 @@ index 203363e..ce6153b 100644
                  DmRumbleChannel *c = weak; if (c && c.engine == engine && c.pattern) return;   // a new effect took the engine meanwhile
                  @try { [engine stopWithCompletionHandler:nil]; }
                  @catch (NSException *x) { if (c && c.engine == engine) [c stoppedEngine:x stage:"stop engine"]; }   // one no channel holds is gone anyway
-@@ -147,9 +151,10 @@ - (BOOL)pulse:(NSError **)error {
+@@ -149,9 +153,10 @@ - (BOOL)pulse:(NSError **)error {
      NSTimeInterval at = MAX(self.engine.currentTime, self.pulseEnd);
      if (!next || ![next startAtTime:at error:error]) return NO;
      self.previous = self.pattern; self.pattern = next; self.pulseEnd = at + PULSE;
@@ -115,7 +115,7 @@ index 203363e..ce6153b 100644
          DmRumbleChannel *c = weak;
          if (!c || c.generation != generation || c.pattern != next || c.level.intensity == 0) return;   // stopped, replaced or silent
          [c guarded:"pulse" work:^{ NSError *e = nil; if (![c pulse:&e]) [c failed:e stage:"pulse"]; }];
-@@ -178,8 +183,12 @@ - (BOOL)startEngine {
+@@ -180,8 +185,12 @@ - (BOOL)startEngine {
      }
      __weak DmRumbleChannel *weak = self;
      uint64_t generation = ++self.generation;
@@ -129,7 +129,7 @@ index 203363e..ce6153b 100644
              DmRumbleChannel *c = weak; if (!c || c.generation != generation) return;
              [c stop];
              dm_haptics_clear(c.player);   // queued effects from before an interruption cannot restart
-@@ -250,8 +259,9 @@ - (void)applyLevel:(dm_haptic_level)level {
+@@ -252,8 +261,9 @@ - (void)applyLevel:(dm_haptic_level)level {
      if (!self.simple) ((id<CHHapticAdvancedPatternPlayer>)self.pattern).isMuted = NO;
      if (level.intensity == 0) {
          // Reuse a warm player for nearby pulses, then release idle hardware. This never times out an active effect.
@@ -140,7 +140,21 @@ index 203363e..ce6153b 100644
              DmRumbleChannel *c = weak; if (c && c.silenceGeneration == silence) [c stop];
          });
      }
-@@ -351,18 +361,23 @@ static void native_stop(int p) {
+@@ -349,10 +359,11 @@ static BOOL pro_send(int p, const uint8_t data[8]) {
+ static void pro_arm(int p, uint64_t t, uint64_t target) {
+     pro_out *o = &pro[p];
+     if (o->armed && o->due <= target) return;
+-    uint64_t gen = ++o->gen; o->armed = YES; o->due = target;
++    uint64_t gen = ++o->gen, hgen = atomic_load(&g_haptics_gen);
++    o->armed = YES; o->due = target;
+     int64_t wait = target > t ? (int64_t)(target - t) : 0;
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), queue, ^{
+-        if (pro[p].gen != gen) return;
++        if (atomic_load(&g_haptics_down) || atomic_load(&g_haptics_gen) != hgen || pro[p].gen != gen) return;
+         pro[p].armed = NO;
+         pro_step(p);
+     });
+@@ -616,18 +627,23 @@ static void native_stop(int p) {
      outputGeneration[p]++;
      if (nativeOutputs[p]) nativeOutputs[p]((dm_haptic_state){.player=p}, gain);
  }
@@ -168,7 +182,7 @@ index 203363e..ce6153b 100644
          NSArray<DmRumbleChannel *> *out = channels[s.player];
  #if !TARGET_OS_IPHONE
          if ([out.firstObject isKindOfClass:DmDs4Channel.class]) { ds4_apply(s); return; }
-@@ -529,12 +544,16 @@ static void suspend(unsigned reason, BOOL on) {
+@@ -767,12 +783,16 @@ static void suspend(unsigned reason, BOOL on) {
  }
  void dm_haptics_apple_focus(int active) { if(queue) suspend(DM_HAPTICS_UNFOCUSED,!active); }
  void dm_haptics_apple_shutdown(void) {
@@ -185,7 +199,7 @@ index 203363e..ce6153b 100644
      NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
      for (int i = 0; i < 5; i++) {
          if (g_haptics_obs[i]) {
-@@ -579,6 +598,8 @@ void dm_haptics_apple_init(void) {
+@@ -817,6 +837,8 @@ void dm_haptics_apple_init(void) {
          pthread_mutex_unlock(&routeLock);
          return;
      }
@@ -195,10 +209,10 @@ index 203363e..ce6153b 100644
      gain = 1;
      rumble_min = 0;
 diff --git a/dm/host/hle_cheats.c b/dm/host/hle_cheats.c
-index c27edc5..26199b3 100644
+index bd33c4a..7c9653e 100644
 --- a/dm/host/hle_cheats.c
 +++ b/dm/host/hle_cheats.c
-@@ -1053,10 +1053,14 @@ void dm_cheats_present(void) {
+@@ -1005,10 +1005,14 @@ void dm_cheats_present(void) {
  
  // The fixed ~60 Hz passes when the game is not presenting (window minimized, graphics suspended or before the first
  // present): a stopped game still changes under its cheats, as on hardware where the cheat process keeps running
@@ -214,7 +228,7 @@ index c27edc5..26199b3 100644
          if (now_ns() - atomic_load(&g_present_ns) < 250000000ull) continue;   // presenting again: the hook applies
          cheats_pass();
      }
-@@ -1069,10 +1073,15 @@ static void *cheat_tick_thread(void *arg) {
+@@ -1021,10 +1025,15 @@ static void *cheat_tick_thread(void *arg) {
  static int g_tick_started __attribute__((section("__DATA,__dm_keep")));
  static void tick_start(void) {
      if (g_tick_started) return;
@@ -233,7 +247,7 @@ index c27edc5..26199b3 100644
  }
  
  // ---------- the cheat states: <build>.enabled, DM_CHEATS_ON, the folder's flag files ----------
-@@ -1883,11 +1892,21 @@ void dm_cheats_init(void) {
+@@ -1835,11 +1844,21 @@ void dm_cheats_init(void) {
  // A clean exit: no cheat runs any more, so the safe-mode flag goes (atexit, and dm_host_exit before its _exit)
  void dm_cheats_exit(void) {
      atomic_store(&g_exiting, 1);   // a pass still running on another thread must not write the flag back
@@ -256,10 +270,10 @@ index c27edc5..26199b3 100644
  // ---------- the Mac cheats menu and panel (callers: front_mac.m; nothing else uses these) ----------
  // Cheap accessors read straight from the shared state: the list itself is rebuilt only from the main thread (this
 diff --git a/dm/host/hle_codec_video.c b/dm/host/hle_codec_video.c
-index 47120c4..9c22649 100644
+index 9b57466..d8c2a69 100644
 --- a/dm/host/hle_codec_video.c
 +++ b/dm/host/hle_codec_video.c
-@@ -695,3 +695,56 @@ HLE_FORCE("_ZN2nn6syncpt3sdk21DestroySyncPointEventEPNS1_18SyncPointEventTypeE",
+@@ -710,3 +710,56 @@ HLE_FORCE("_ZN2nn6syncpt3sdk21DestroySyncPointEventEPNS1_18SyncPointEventTypeE",
      static void (*destroy)(void *); if (!destroy && !(destroy = guest_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE"))) die("nn::os::DestroySystemEvent missing");
      destroy(e); SPT(e)->magic = 0;
  }
@@ -317,10 +331,10 @@ index 47120c4..9c22649 100644
 +    pthread_mutex_unlock(&g_spt_mu);
 +}
 diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
-index 0794371..0655d1c 100644
+index da9b01b..b6421b9 100644
 --- a/dm/host/hle_lifecycle.c
 +++ b/dm/host/hle_lifecycle.c
-@@ -41,7 +41,12 @@ __attribute__((weak)) void dm_audren_teardown_post(void) {}
+@@ -58,7 +58,12 @@ __attribute__((weak)) void dm_audren_teardown_post(void) {}
  __attribute__((weak)) void dm_movie_stop_all(void) {}
  __attribute__((weak)) void dm_movie_teardown_post(void) {}
  __attribute__((weak)) void dm_save_sync_stop(void) {}
@@ -330,10 +344,10 @@ index 0794371..0655d1c 100644
 +__attribute__((weak)) void dm_codec_video_stop_all(void) {}
 +__attribute__((weak)) void dm_codec_video_teardown_post(void) {}
 +__attribute__((weak)) void dm_cheats_teardown(void) {}
+ __attribute__((weak)) void dm_gfx_quit_begin(void) {}
  __attribute__((weak)) void dm_gfx_teardown(void) {}
  __attribute__((weak)) void dm_fs_teardown(void) {}
- __attribute__((weak)) void dm_ue_malloc_teardown(void) {}
-@@ -53,13 +58,18 @@ void dm_host_teardown_for_shell(void) {
+@@ -82,16 +87,21 @@ void dm_host_teardown_for_shell(void) {
      dm_audren_stop_all();
      dm_audio_stop_all();
      dm_movie_stop_all();
@@ -342,17 +356,20 @@ index 0794371..0655d1c 100644
 -    dm_haptics_apple_teardown();
 +    dm_haptics_apple_shutdown();
      dm_guest_clock_wake_teardown();
+     dm_gfx_quit_begin();
      dm_gfx_suspend(1);
      dm_threads_park_all();
 +    dm_haptics_apple_teardown();
 +    dm_switch2_teardown();
      dm_audren_teardown_post();
+     dm_sf_teardown();
+     dm_irs_teardown();
      dm_movie_teardown_post();
 +    dm_codec_video_teardown_post();
 +    dm_cheats_teardown();
      dm_gfx_teardown();
-     dm_fs_teardown();
-     dm_guest_memory_release(1);
+     dm_net_teardown();
+     dm_sdk16_teardown();
 diff --git a/dm/host/pad_switch2_apple.h b/dm/host/pad_switch2_apple.h
 index cf7b96d..56f3d6d 100644
 --- a/dm/host/pad_switch2_apple.h
@@ -366,7 +383,7 @@ index cf7b96d..56f3d6d 100644
  s2_pad *dm_switch2_pads(void);                          // the pads, a list through next
  // Rumble: the sink for a player whose pad is a Switch 2 controller (dm_haptics_apple_set_sink(player, dm_switch2_rumble)). The game's two full-key motors, left and right, reach the
 diff --git a/dm/host/pad_switch2_apple.m b/dm/host/pad_switch2_apple.m
-index b04bdc7..36895b3 100644
+index 2e2cac0..3e9520a 100644
 --- a/dm/host/pad_switch2_apple.m
 +++ b/dm/host/pad_switch2_apple.m
 @@ -58,6 +58,7 @@ @interface S2Session : NSObject <CBPeripheralDelegate>
@@ -401,7 +418,7 @@ index b04bdc7..36895b3 100644
          S2Session *s = w; if (!s || !s->_pending || s->_seq != mine) return;
          s->_pending = NO; void (^d)(NSData *) = s->_cb; s->_cb = nil;
          LOG("[sw2] %s: command 0x%02x timed out", s2_kind(s->_pid), id);
-@@ -451,16 +457,17 @@ - (void)centralManagerDidUpdateState:(CBCentralManager *)c {
+@@ -457,16 +463,17 @@ - (void)centralManagerDidUpdateState:(CBCentralManager *)c {
  #if TARGET_OS_OSX
          static BOOL asked;
          if (!g_host_known && !asked) {   // this Mac's address, from the Bluetooth host controller once the app may use Bluetooth (off the main queue: the first call can take seconds); the scan starts after it
@@ -421,7 +438,7 @@ index b04bdc7..36895b3 100644
                  });
              });
              return;
-@@ -490,8 +497,9 @@ - (void)centralManager:(CBCentralManager *)c didDiscoverPeripheral:(CBPeripheral
+@@ -496,8 +503,9 @@ - (void)centralManager:(CBCentralManager *)c didDiscoverPeripheral:(CBPeripheral
      g_sessions[p.identifier] = s;
      LOG("[sw2] %s %s (rssi %d), connecting", use == S2_ADV_WAKE ? "woke:" : "pairing:", s2_kind(a.pid), rssi.intValue);
      [c connectPeripheral:p options:nil];
@@ -432,7 +449,7 @@ index b04bdc7..36895b3 100644
          S2Session *t = g_sessions[id];
          if (t && t.peripheral.state != CBPeripheralStateConnected) { LOG("[sw2] connecting timed out"); [wc cancelPeripheralConnection:t.peripheral]; s2_session_closed(t); }
      });
-@@ -534,12 +542,51 @@ static void s2_rumble_timer(void) {
+@@ -540,12 +548,51 @@ static void s2_rumble_timer(void) {
      }];
  }
  
@@ -502,10 +519,10 @@ index f7eb193..e52c024 100644
      if (system(rmcmd)) fprintf(stderr, "cannot remove %s\n", root);   // NOLINT(bugprone-command-processor): a fixed rm of the folder mkdtemp made above, no outside input
      printf("%d / %d checks passed\n", checks - fails, checks);
 diff --git a/dm/host/tests/t_controllers_mac.m b/dm/host/tests/t_controllers_mac.m
-index 9619d97..a29b3c7 100644
+index b460907..f4de3cf 100644
 --- a/dm/host/tests/t_controllers_mac.m
 +++ b/dm/host/tests/t_controllers_mac.m
-@@ -185,6 +185,7 @@ static IOReturn fake_write(IOHIDDeviceRef d, IOHIDReportType type, CFIndex id, c
+@@ -165,6 +165,7 @@ static IOReturn fake_write(IOHIDDeviceRef d, IOHIDReportType type, CFIndex id, c
  void dm_motion_clear_joy(int p, int side) { assert(p >= 0 && p < DM_PLAYERS && (side == 0 || side == 1)); ++joy_motion_clears[p][side]; }
  void dm_haptics_apple_set_sink(int p, void (*s)(const dm_haptic_state *)) { (void)p; (void)s; }
  int dm_switch2_start(const dm_switch2_front *f) { (void)f; return 0; }
@@ -514,10 +531,10 @@ index 9619d97..a29b3c7 100644
  void dm_switch2_rumble(const dm_haptic_state *s) { (void)s; }
  static dm_motion motions[DM_PLAYERS]; static int motion_present[DM_PLAYERS];
 diff --git a/dm/host/tests/t_haptics_apple.m b/dm/host/tests/t_haptics_apple.m
-index 9efa8f9..041eb69 100644
+index 47a660b..a6a365d 100644
 --- a/dm/host/tests/t_haptics_apple.m
 +++ b/dm/host/tests/t_haptics_apple.m
-@@ -624,5 +624,53 @@ int main(void) { @autoreleasepool {
+@@ -907,5 +907,53 @@ int main(void) { @autoreleasepool {
      assert(gain == 1 && rumble_min == 0 && dm_haptics_apple_controller_intensity(0.4f) == 0.4f);
      dm_haptics_apple_shutdown();
      dm_haptics_apple_teardown();
@@ -569,13 +586,13 @@ index 9efa8f9..041eb69 100644
 +    for (TestTimer *timer in haltTimers) timer.block();
 +    assert(oldEngine.stops == stopsAtTeardown);
 +    dm_haptics_apple_teardown();
-     puts("Apple haptics: channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, the DualSense's handles, level cutoff and the DualShock 4 route passed");
+     puts("Apple haptics: channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, Joy-Con recovery and lifetime, the DualSense's handles, level cutoff, DualShock 4, Pro Controller and 8BitDo report routes passed");
  } }
 diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
-index 3654bb0..a623793 100644
+index a631ea8..1c6e931 100644
 --- a/dm/ios/Sources/DmGamepad.m
 +++ b/dm/ios/Sources/DmGamepad.m
-@@ -856,7 +856,9 @@ void dm_gamepad_reset(void) {   // On resign active: release everything (a key h
+@@ -922,7 +922,9 @@ void dm_gamepad_reset(void) {   // On resign active: release everything (a key h
      if (g_merge) dm_pad_set(0, 0, 0, 0, 0);
      else for (int p = 0; p < DM_PLAYERS; p++) if (g_held[p]) dm_pad_set_player(p, 0, 0, 0, 0, 0);
  }

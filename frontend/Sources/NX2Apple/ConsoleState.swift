@@ -35,6 +35,7 @@ struct ConsoleGame: Identifiable {
     var version: String
     var platforms: [Platform]
     var artwork: NSImage?
+    var icon: NSImage? = nil
     /// The game's large artwork (the hero slot, at screen size), for the home screen's backdrop: loaded for the focused game only.
     var hero: NSImage?
     var heroFocus = UnitPoint.center
@@ -58,7 +59,23 @@ struct ConsoleGame: Identifiable {
     var lastPlayed: Date?
     var playSeconds: Double = 0
     var olderTools = false
+    var isMacNativeGames = false
+    var builtTunedEngineName: String? = nil
+    var tunedEngineNames: [String] = []
+    var activeMacEngine: EngineUpstreamKind? = nil
+    var builtMacEngines: [EngineUpstreamKind] = []
     var lastSave: Date?
+
+    var activeEngineBadgeName: String? {
+        if let activeMacEngine, builtMacEngines.count > 1 || activeMacEngine != .nxnative {
+            return activeMacEngine.displayName
+        }
+        return builtTunedEngineName ?? (isMacNativeGames ? EngineUpstreamKind.macNativeGames.displayName : nil)
+    }
+    /// nxkit built the app without a game profile (NxkitBuildProfile, v0lumehi/nxkit#54), read by the driver: the tile and the page say so.
+    var genericBuild: NxkitBuildProfile?
+    /// The prefilled report for such a build (NxkitFeedback.genericBuildReportURL), opened only when the player chooses Report.
+    var genericReport: URL?
 
     /// The console's order: the games this Mac can play first, then the rest, each group in the order it came in.
     static func readyFirst(_ games: [ConsoleGame]) -> [ConsoleGame] {
@@ -144,13 +161,13 @@ enum ConsoleSheet: Equatable {
     /// gamePad: a game's controller settings (its Controls rows: rumble, and its own button mapping), opened from its options.
     /// library: the menu's Library page (the library's switch, the way to the cloud saves). settings: its General page (the display
     /// language, the app's update, the launcher after a game), language: the display language list.
-    /// cloudSaves: each game's cloud save state and time, as a page of its own over the whole screen.
+    /// cloudSaves: each game's cloud save state and time in a side panel.
     /// confirmExit: "Leave console mode?", over what is open (the menu's Exit, or B on the home screen).
     /// confirmMapping: "Save changes?", leaving the button mapping after something on it changed.
     /// cloudSave: the cloud's save and this Mac's both changed, or the cloud's cannot be read: the player chooses before the start (#957).
     /// advanced: a game's advanced options. confirmReset: "Reset this game's options?". confirmUpdate: install the app's update, or restart into it.
     case options(String), controllers, explanation(String), homeButtonHint, menu, mapping, gamePad(String), library, settings, language, cloudSaves, confirmExit, confirmMapping
-    case advanced(String), confirmReset(String), confirmUpdate, cloudSave(CloudSaveQuestion)
+    case advanced(String), confirmReset(String), confirmUpdate, cloudSave(CloudSaveQuestion), mngMigration(MngMigrationQuestion)
     /// #816: a game's page (A on a tile), all games with their filters, the search with its keyboard, the builds, the quick menu (−),
     /// a game's Manage panel, "stopped unexpectedly" after a crash, and the questions before Stop and before quitting a paused game (#952).
     case gamePage(String), allGames, search, builds, quickMenu, manage(String), stopped, confirmStopBuild, confirmQuitPaused
@@ -163,14 +180,8 @@ enum ConsoleSheet: Equatable {
         default: return false
         }
     }
-    /// Pages over the whole screen rather than a panel at the side: the cloud saves, a game's controller settings, the button mapping,
-    /// a game's page, all games, the search and the builds.
-    var isFullScreen: Bool {
-        switch self {
-        case .cloudSaves, .gamePad, .mapping, .gamePage, .allGames, .search, .builds, .supportedGames: return true
-        default: return false
-        }
-    }
+    /// Console destinations keep the Library context visible behind a trailing panel.
+    var isFullScreen: Bool { false }
     var scope: String {
         switch self {
         case .gamePage: return "console.gamePage"
@@ -185,6 +196,7 @@ enum ConsoleSheet: Equatable {
         case .confirmQuitPaused: return "console.confirmQuitPaused"
         case .language: return "console.language"
         case .cloudSave: return "console.cloudSave"
+        case .mngMigration: return ConsoleMngMigrationView.scope
         case .confirmExit: return "console.confirmExit"
         case .confirmMapping: return "console.confirmMapping"
         case .advanced: return "console.advanced"
@@ -280,6 +292,7 @@ struct ConsoleState {
     var assigningControllerID: String?
     var starting: ConsoleStarting = .preparing
     var assigningPlayer: Int?
+    var launchCancellable = false
     var startingGameID: String?
     var exited = false
     var time: Date = Date()
@@ -336,7 +349,7 @@ struct ConsoleState {
     }
     mutating func openCloudSaves(_ rows: [ConsoleSaveRow]) {
         guard !exited, startingGameID == nil, presentedSheet != .cloudSaves else { return }
-        saveRows = rows
+        saveRows = gameContextID.map { id in rows.filter { $0.id == id } } ?? rows
         sheets.append(.cloudSaves)
     }
     mutating func openLibrary() {
@@ -407,9 +420,15 @@ struct ConsoleState {
         startingGameID = nil
         sheets = [.cloudSave(question)]
     }
+    /// First-time MNG shared-save migration choice presented before launching.
+    mutating func askMngMigration(_ question: MngMigrationQuestion) {
+        guard !exited else { return }
+        startingGameID = nil
+        sheets = [.mngMigration(question)]
+    }
     mutating func back() {
         guard !exited else { return }
-        if startingGameID != nil { return } // the driver ends Starting when the game window appears
+        if startingGameID != nil { return }
         if presentedSheet == .mapping, mappingRow != nil { mappingRow = nil; return }   // B in a button's choices goes back to the list
         if presentedSheet == .mapping, mappingChanged { sheets.append(.confirmMapping); return }   // asks before leaving changes
         if presentedSheet == .mapping { mappingOrigin = nil; pendingMenuSwapAB = nil; mappingUndo = nil }
@@ -422,7 +441,7 @@ struct ConsoleState {
         else { confirmExit() }   // B on the home screen asks before leaving
     }
     mutating func exitToDesktop() { exited = true; sheets = []; startingGameID = nil; assigningPlayer = nil; assigningControllerID = nil; mappingRow = nil; mappingGameID = nil; mappingOrigin = nil; pendingMenuSwapAB = nil; mappingUndo = nil }
-    mutating func returnFromGame() { exited = false; startingGameID = nil; sheets = []; assigningPlayer = nil; assigningControllerID = nil; mappingRow = nil; mappingGameID = nil }
+    mutating func returnFromGame() { launchCancellable = false; exited = false; startingGameID = nil; sheets = []; assigningPlayer = nil; assigningControllerID = nil; mappingRow = nil; mappingGameID = nil }
     mutating func setOption(game id: String, setting env: String, value: String) {
         guard !exited, startingGameID == nil, let i = games.firstIndex(where: { $0.id == id }),
               let setting = games[i].visibleSettings.first(where: { $0.env == env }), setting.accepts(value) else { return }
@@ -470,6 +489,8 @@ struct ConsoleState {
     func askResetOptions(_ gameID: String)
     func resetOptions(_ gameID: String)
     func openOnDesktop(_ gameID: String)
+    /// Report on the page of a game nxkit built without a game profile: its prefilled issue (ConsoleGame.genericReport) in the browser.
+    func openGenericBuildReport(_ gameID: String)
     func buildGame(_ gameID: String, queueOnly: Bool)
     /// A launcher switch (on the Library, Controllers or Settings page), and the app's update (checked, or asked about and then installed or restarted into).
     func setPref(_ pref: ConsolePref, on: Bool)
@@ -510,6 +531,8 @@ struct ConsoleState {
     func chooseCloudSave(_ choice: CloudSaveCheck.Choice)
     /// The cloud save question's Try again: the check runs again.
     func retryCloudSave()
+    /// First-time MNG shared-save migration decision before launching.
+    func chooseMngMigration(_ choice: MngSaveMigration.Choice)
 
     // #816 (ConsoleState+Pages.swift): a game's page and its tabs, all games (filter on L and R, order on Y), the search and its
     // keyboard, the builds and Stop (asked first), the quick menu and a game's Manage panel.
@@ -532,12 +555,17 @@ struct ConsoleState {
     func stopBuild()
     func openQuickMenu()
     func openManage(_ gameID: String)
+    func setDefaultMacEngine(_ gameID: String, upstream: EngineUpstreamKind)
+    func launchWithMacEngine(_ gameID: String, upstream: EngineUpstreamKind)
     /// #952: the paused game plays again, and the answer Quit to "Quit <game>?" (the paused game quits, then what waited for it runs).
     func resume(_ gameID: String)
     func quitPausedGame()
+    /// Cancel on the Controllers page's "Press a button…" notice: no player waits for a button any more.
+    func cancelAssignment()
 }
 
 extension ConsoleDriver {
+    func cancelAssignment() {}
     func setPadMode(_ mode: PadMode) {}
     func setPadSends(button: String, to output: String) {}
     func resetPadMapping() {}
@@ -557,6 +585,7 @@ extension ConsoleDriver {
     func askResetOptions(_ gameID: String) {}
     func resetOptions(_ gameID: String) {}
     func openOnDesktop(_ gameID: String) { exitToDesktop() }
+    func openGenericBuildReport(_ gameID: String) {}
     func buildGame(_ gameID: String, queueOnly: Bool) {}
     func setPref(_ pref: ConsolePref, on: Bool) {}
     func appUpdateAction() {}
@@ -567,6 +596,7 @@ extension ConsoleDriver {
     func openHomeButtonSettings() { back() }
     func chooseCloudSave(_ choice: CloudSaveCheck.Choice) { back() }
     func retryCloudSave() { back() }
+    func chooseMngMigration(_ choice: MngSaveMigration.Choice) { back() }
     func openGamePage(_ gameID: String) {}
     func stepGameTab(_ step: Int) {}
     func openAllGames() {}
@@ -586,6 +616,8 @@ extension ConsoleDriver {
     func stopBuild() {}
     func openQuickMenu() {}
     func openManage(_ gameID: String) {}
+    func setDefaultMacEngine(_ gameID: String, upstream: EngineUpstreamKind) {}
+    func launchWithMacEngine(_ gameID: String, upstream: EngineUpstreamKind) {}
     func resume(_ gameID: String) {}
     func quitPausedGame() {}
 }

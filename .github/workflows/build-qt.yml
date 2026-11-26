@@ -49,6 +49,10 @@ jobs:
     needs: shell-template
     runs-on: windows-latest
     steps:
+      - name: Disable Git CRLF conversion
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download the DmShell.app template
@@ -89,7 +93,7 @@ jobs:
           python tools/engine.py tree --out engine-tree
           du -sh engine-tree
 
-      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
 
@@ -187,6 +191,7 @@ jobs:
             --collect-submodules PySide6.QtCore \
             --collect-submodules PySide6.QtGui \
             --collect-submodules PySide6.QtWidgets \
+            --collect-submodules PySide6.QtSvg \
             --collect-submodules nspb_qt \
             --hidden-import nspb_qt.app_update \
             --hidden-import nspb_qt.win.toolchain \
@@ -211,6 +216,7 @@ jobs:
             --hidden-import PySide6.QtCore \
             --hidden-import PySide6.QtGui \
             --hidden-import PySide6.QtWidgets \
+            --hidden-import PySide6.QtSvg \
             --exclude-module PySide6.QtWebEngineCore \
             --exclude-module PySide6.QtWebEngineWidgets \
             --exclude-module PySide6.QtWebEngineQuick \
@@ -277,11 +283,14 @@ jobs:
           cp -r ../wheels "NX2Apple/wheels"
           # The engine tree goes inside the app folder, where the launcher finds it at
           # <exe_dir>/engine (and also at <exe_dir>/../engine) and skips the repo/sync route entirely.
+          # Refresh .engine-files after Windows tools (nx_extract.exe, dmsh_xlate.dll, spirv-cross.exe,
+          # glslangValidator.exe) were added so bundled pruning keeps them and drops stale upgrade files.
+          python ../../tools/engine.py tree-manifest --out ../../engine-tree
           cp -r ../../engine-tree "NX2Apple/engine"
           NSPB_PACKAGED_BUNDLE_DIR="$PWD/NX2Apple/_internal" \
           NSPB_ENGINE_DIR="$PWD/NX2Apple/engine" \
           QT_QPA_PLATFORM=offscreen \
-            python -m unittest discover -s ../tests -p "test_swift_parity.py" -v
+            python -X faulthandler -m unittest discover -s ../tests -p "test_swift_parity.py" -v
           powershell -Command "Compress-Archive -Path 'NX2Apple' -DestinationPath '../NX2Apple-windows-x64.zip'"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

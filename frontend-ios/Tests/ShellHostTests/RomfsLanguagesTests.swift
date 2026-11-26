@@ -81,7 +81,7 @@ import Testing
         try rejected.write(to: picked.appendingPathComponent("romfs.img"))
         try #require(BookmarkStore(defaults: box.defaults(title), key: BookmarkStore.gameDataKey).store(picked))
 
-        let settings = ShellSettingsStore(defaults: UserDefaults(suiteName: "t-shell-\(UUID().uuidString)")!)
+        let settings = ShellSettingsStore(defaults: TestDefaults.make("t-shell"))
         let host = ShellHostModel(config: box.config(), shellSettings: settings)
         await host.waitForDataChecks()
         let rows = try #require(host.details.first { $0.id == title }).sections.flatMap(\.rows)
@@ -193,7 +193,7 @@ import Testing
         #expect(RomfsLanguages.isFallbackRow(emitted))
         let narrowed = RomfsLanguages.applying(to: profile, options: RomfsLanguages.options(in: dir))
         let language = try #require(langRow(narrowed))
-        #expect(language.options?.map { $0[0] } == ["en-US", "ja", "fr", "zh-Hant", "zh-Hans"])
+        #expect(language.options?.map { $0[0] } == ["en-US", "ja", "fr", "zh-Hant", "zh-Hans", "pl", "th"])
         #expect(language.def == "en-US")
         #expect(language.note == "")
         #expect(language.accepts("zh-Hans") && !language.accepts("pt-BR"))

@@ -21,8 +21,9 @@ extension ShellInstall {
     /// The shell project (prepared by the install's own script call) built for iOS with signing off, as build_shell.sh --build does.
     /// `bundleID` is the one shell.json holds, so the IPA keeps the identifier of the install.
     package static func exportBuildCommand(xcrun: String, root: String, bundleID: String) -> [String] {
-        [xcrun, "xcodebuild", "-project", projectFolder(root: root) + "/" + projectName, "-scheme", scheme,
-         "-configuration", "Release", "-destination", "generic/platform=iOS", "-derivedDataPath", exportDerivedData(root: root),
+        [xcrun, "xcodebuild", "-project", projectFolder(root: root) + "/" + projectName, "-target", scheme,
+         "-configuration", "Release", "-sdk", "iphoneos",
+         "SYMROOT=\(exportDerivedData(root: root))/Build/Products", "OBJROOT=\(exportDerivedData(root: root))/Build/Intermediates.noindex",
          "PRODUCT_BUNDLE_IDENTIFIER=\(bundleID)", "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "CODE_SIGN_IDENTITY=", "build"]
     }
 
@@ -37,6 +38,36 @@ extension ShellInstall {
 
     /// codesign refuses a file with a resource fork or Finder information.
     package static func cleanAttributesCommand(app: String) -> [String] { ["/usr/bin/xattr", "-cr", app + "/" + scheme] }
+
+    /// Byte size of an exported artifact: for a regular file (such as `.ipa`) its file size, and for a bundle directory (such as
+    /// `.framework` or `.app`) the overflow-safe recursive sum of regular files inside it (skipping symlinks and directory inodes).
+    package static func artifactSizeBytes(atPath path: String, fm: FileManager = .default) -> Int64 {
+        guard !path.isEmpty else { return 0 }
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let fileType = attrs[.type] as? FileAttributeType else {
+            return 0
+        }
+        if fileType == .typeRegular {
+            return max(0, (attrs[.size] as? NSNumber)?.int64Value ?? 0)
+        }
+        guard fileType == .typeDirectory else { return 0 }
+        let rootURL = URL(fileURLWithPath: path, isDirectory: true)
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: keys) else { return 0 }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: Set(keys)),
+                  vals.isSymbolicLink != true,
+                  vals.isRegularFile == true,
+                  let sz = vals.fileSize,
+                  sz > 0 else {
+                continue
+            }
+            let (next, overflow) = total.addingReportingOverflow(Int64(sz))
+            total = overflow ? Int64.max : next
+        }
+        return total
+    }
 
     /// The IPA: the stage folder holds `Payload/<app>.app`, and ditto writes it with Payload as the root (see `BuildCommands.ipaCommand`).
     package static func zipCommand(root: String) -> [String] {
@@ -140,7 +171,7 @@ extension ShellInstaller {
         // icon.png is the fallback): a game rebuilt since its last install gets its banner back too
         for game in library.games {
             let picked = game.titleID == titleID ? pickedArtwork : nil
-            if let banner = ShellInstall.placeBanner(titleID: game.titleID, framework: game.framework, banners: banners, picked: picked) {
+            if let banner = ShellInstall.placeBanner(titleID: game.titleID, framework: game.framework, banners: banners, picked: picked, ensureCached: ensureBanner) {
                 log("banner: \(game.titleID) \(banner)\n")
             }
         }
@@ -173,6 +204,7 @@ extension ShellInstaller {
         ShellInstall.refreshProjectLinks(root: root, resources: resources, repo: repo)
         ShellInstall.writeProjectFrameworks(root: root, games: library.games)
         ShellInstall.pruneEmbeddedFrameworks(root: root, keeping: library.games)
+        ShellHotInstall.writeProjectStamp(root: root, resources: resources, repo: repo)
         end(Self.projectStageID, projectName, ok: true)
         return (library, env, nil, checked.notes)
     }
